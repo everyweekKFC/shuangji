@@ -1,0 +1,14 @@
+[project]
+name = "shuangji"
+version = "1.0.0"
+description = "爽记：话一说，账就记好了"
+requires-python = ">=3.10"
+dependencies = ["flet==1.1.4"]
+
+[tool.flet]
+# 手机桌面/任务栏上显示的名字
+product = "爽记"
+# 组织名，反向域名写法
+org = "com.example"
+# 安卓包名，全局唯一；和别的 App 重名会互相覆盖安装
+bundle_id = "com.warca.shuangji"
