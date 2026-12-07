@@ -1,6 +1,6 @@
 [project]
 name = "shuangji"
-version = "1.0.0"
+version = "2.0.0"
 description = "爽记：话一说，账就记好了"
 requires-python = ">=3.10"
 dependencies = ["flet==1.1.4"]
