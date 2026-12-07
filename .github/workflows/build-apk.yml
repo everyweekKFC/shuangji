@@ -5,12 +5,68 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+# 需要写权限：第一次构建时自动生成签名文件并提交回仓库
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      # 固定签名：同一份 keystore，每次构建签名都一样，新版本才能覆盖安装旧版本
+      - name: 准备签名
+        shell: bash
+        env:
+          # 只在「第一次自动生成」时用到；生成后会写进 签名/keystore.env 一起提交
+          NEW_STORE_PASSWORD: shuangji-2026-sign
+          NEW_KEY_PASSWORD: shuangji-2026-sign
+        run: |
+          set -euo pipefail
+          mkdir -p 签名
+
+          if [ ! -f 签名/keystore.b64 ] || [ ! -f 签名/keystore.env ]; then
+            echo "::warning::没有找到 签名/keystore.b64 或 签名/keystore.env，本次自动生成一个新的固定签名"
+            rm -f 签名/release.keystore
+            keytool -genkeypair \
+              -keystore 签名/release.keystore \
+              -storetype JKS \
+              -alias shuangji \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$NEW_STORE_PASSWORD" \
+              -keypass "$NEW_KEY_PASSWORD" \
+              -dname "CN=Shuangji, OU=Personal, O=Warca, L=Beijing, ST=Beijing, C=CN"
+            base64 -w0 签名/release.keystore > 签名/keystore.b64
+            echo >> 签名/keystore.b64
+            {
+              echo "KEYSTORE_PASSWORD=$NEW_STORE_PASSWORD"
+              echo "KEY_PASSWORD=$NEW_KEY_PASSWORD"
+              echo "KEY_ALIAS=shuangji"
+            } > 签名/keystore.env
+            rm -f 签名/release.keystore
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add 签名/keystore.b64 签名/keystore.env
+            git commit -m "chore: 自动生成固定签名文件 [skip ci]" || true
+            git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::提交签名文件失败（可能是仓库 Actions 权限为只读）。请手动把 签名/keystore.b64 和 签名/keystore.env 提交到仓库，否则下次构建签名会变、无法覆盖安装。"
+          fi
+
+          base64 -d 签名/keystore.b64 > 签名/release.keystore
+          set -a
+          . 签名/keystore.env
+          set +a
+          {
+            echo "FLET_ANDROID_SIGNING_KEY_STORE=$PWD/签名/release.keystore"
+            echo "FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "FLET_ANDROID_SIGNING_KEY_PASSWORD=$KEY_PASSWORD"
+            echo "FLET_ANDROID_SIGNING_KEY_ALIAS=$KEY_ALIAS"
+          } >> "$GITHUB_ENV"
+          echo "签名已就绪：alias=$KEY_ALIAS"
 
       - name: Build APK
         uses: flet-dev/flet-build-action@v1
@@ -24,3 +80,13 @@ jobs:
           name: shuangji-apk
           path: build/apk
           if-no-files-found: error
+
+      # 把签名文件也传一份，方便自己留底（丢了就永远无法覆盖安装）
+      - name: 备份签名文件
+        uses: actions/upload-artifact@v5
+        with:
+          name: shuangji-signing-backup
+          path: |
+            签名/keystore.b64
+            签名/keystore.env
+          if-no-files-found: warn
