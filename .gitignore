@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Flet 构建产物
+build/
+.flet/
+.tmp/
+*.log
+启动日志.txt
+
+# 本地工具（双击启动 / 手机预览 / 放行防火墙），不进仓库
+本地工具/
+
+# 签名：keystore.b64 和 keystore.env 必须进仓库（否则每次签名都变），
+# 但构建时临时解出来的二进制不提交
+签名/release.keystore
+
+# 运行期产物（二维码里的 IP 会变，不该进仓库）
+手机预览二维码.png
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
