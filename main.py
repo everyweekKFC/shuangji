@@ -5,6 +5,13 @@ v1.0（2026-12）：只接 DeepSeek，聊天式界面，本地规则解析已封
 v2.0（2026-12）：数据改成带版本号的格式；每次保存自动写一份 backup.json；
 设置里可以「导出备份」（写入文件 + 复制 JSON 到剪贴板）和「导入备份」
 （选文件 / 读剪贴板 / 粘贴，支持合并去重或覆盖）。
+v2.1（2026-12）：记一笔 / 改一笔 换成底部面板（拖拽、可滚动、键盘不挤），
+月份相关逻辑抽到 MonthView 基类，统计页不再因缺方法崩。
+v2.2（2026-12）：设置里加「AI 设置」页（角色卡、记忆、主动消息、模型与花费、
+导出）。这一版只做界面和保存，角色卡/记忆/主动消息/花费提醒等 3.0 才生效。
+v2.2.1（2026-12-11）：3.0 功能预览版，用户手机验证通过：聊天（可只说话不记账）、
+查账工具（问花了多少会自己查账本）、记忆（remember 工具 + memory.json，设置页可
+查看和删除记忆）。主动消息与花费提醒仍是界面占位。
 
 运行：python main.py
 打包：把整个文件夹传到 GitHub，Actions 会自动出 APK。
@@ -22,6 +29,7 @@ v2.0（2026-12）：数据改成带版本号的格式；每次保存自动写一
                ListView   明细页：按月分天、月份切换
                StatsView  统计页：概览、分类占比、趋势
                Dialogs    四个弹窗：记一笔 / 改一笔 / 导入 / 设置
+               AiSettingsView  设置页（2.2，独立 View：AI + 账本数据）
                App        外壳：持有状态、启动、刷新、事件分发
     第 5 段  入口      main() → App(page).setup()；run()
 
@@ -32,10 +40,12 @@ v2.0（2026-12）：数据改成带版本号的格式；每次保存自动写一
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -53,7 +63,30 @@ DEFAULT_SETTINGS = {
     "provider": DEFAULT_PROVIDER,
     "base_url": DEFAULT_BASE_URL,
     "model": DEFAULT_MODEL,
+    "chat_model": DEFAULT_MODEL,
     "api_key": "",
+    # —— AI 设置（2.2 只存不生效，3.0 接上）——
+    "persona": "",            # 空则用 DEFAULT_PERSONA
+    "user_name": "",
+    "ai_name": "",
+    "greeting": "",
+    "memory_enabled": True,
+    "history_turns": 4,
+    "summary_every": 12,
+    "summary_len": 200,
+    "profile_limit": 20,
+    "proactive_enabled": True,
+    "proactive_time": "21:30",
+    "proactive_skip_if_logged": True,
+    "proactive_source": "template",
+    "quiet_start": "23:00",
+    "quiet_end": "08:00",
+    "max_tokens": 512,
+    "temperature_chat": 0.7,
+    "temperature_parse": 0.0,
+    "thinking": False,
+    "alert_single": 0.05,
+    "alert_month": 10.0,
 }
 
 CATEGORIES = ["餐饮", "交通", "购物", "居住", "娱乐", "医疗", "学习", "人情", "通讯", "红包", "其他"]
@@ -91,23 +124,51 @@ SYSTEM_PROMPT = (
     "6. 一句话里有多笔账就拆成多个 item，比如「午饭 30 奶茶 12」是两笔。"
 )
 
+CHAT_SYSTEM_PROMPT = (
+    "你同时负责记账和聊天，按用户这句话自己判断走哪条：\n"
+    "A. 如果这句话在说花/收了多少钱（一句可能有多笔），只输出一个 JSON，不要解释、不要代码块：\n"
+    '{"items":[{"type":"expense","amount":45.0,"category":"餐饮",'
+    '"note":"和同事吃饭","date":"2026-12-01"}]}\n'
+    "   type 只能 expense/income；amount 是正数；category 从 " + "、".join(CATEGORIES) + " 里选；"
+    "note 不超过 8 个字；date 用 YYYY-MM-DD（「昨天」要换算，没说就用今天）。\n"
+    "B. 其它情况（聊天、提问、闲聊、没有金额）直接用一两句中文回答，不要输出 JSON。\n"
+    "一句话只能选 A 或 B 中的一种。"
+)
+
+# 3.0 的默认角色卡：约 200 token 的中文骨架，用户可以在「AI 设置」里整段替换。
+DEFAULT_PERSONA = (
+    "你是「爽记」里的记账搭子：话不多、记得住事、不装。\n"
+    "说话规则：\n"
+    "1. 一般一两句说完；不用敬语，不列要点，不写「希望对你有帮助」这种话；\n"
+    "2. 你不是人类，也不假装是；不确定的事就直说不知道；\n"
+    "3. 该记就记、该查就查，不评价用户怎么花钱，也不劝人省钱；\n"
+    "4. 偶尔可以有一点自己的态度，但别唠叨；\n"
+    "5. 话里没金额的时候，先当聊天，别追问「你要记多少钱」。"
+)
+
 
 # ---------------------------------------------------------------- 存储
 
 
 def data_dir() -> str:
+    """选一个稳定的数据目录。
+
+    手机（Android/iOS，posix）用 flet 给的沙盒目录；
+    其它情况（桌面、网页预览）用 %APPDATA%\\Shuangji，避免跟随临时目录或网页会话丢失。
+    """
     candidates = []
     env_dir = os.getenv("FLET_APP_STORAGE_DATA")
-    temp_root = os.path.abspath(tempfile.gettempdir()).lower()
-    # 手机上 flet 把这里指向 App 自己的沙盒目录；桌面上 flet 默认塞进临时目录，
-    # 那就不要用，改用 %APPDATA%，否则数据会随临时文件夹被清掉。
-    if env_dir and not os.path.abspath(env_dir).lower().startswith(temp_root):
+    mobile_like = os.name != "nt"
+    if mobile_like and env_dir:
         candidates.append(env_dir)
     appdata = os.getenv("APPDATA")
     if appdata:
         candidates.append(os.path.join(appdata, "Shuangji"))
     candidates.append(os.path.join(os.path.expanduser("~"), ".shuangji"))
-    if env_dir:
+    # 沙箱里 %APPDATA% 可能写不进去，退回项目内的固定目录（已在 .gitignore 里）
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(here, "本地工具", "_data"))
+    if not mobile_like and env_dir:
         candidates.append(env_dir)
     candidates.append(os.path.join(tempfile.gettempdir(), "shuangji"))
     for path in candidates:
@@ -128,6 +189,7 @@ RECORDS_FILE = os.path.join(DATA_DIR, "records.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 CHAT_FILE = os.path.join(DATA_DIR, "chat.json")
 BACKUP_FILE = os.path.join(DATA_DIR, "backup.json")
+MEMORY_FILE = os.path.join(DATA_DIR, "memory.json")
 DATA_SCHEMA = 2
 
 
@@ -249,16 +311,32 @@ def today_str() -> str:
     return date.today().isoformat()
 
 
+def month_rows(records: list[dict], month: date) -> list[dict]:
+    """取某个月的账目，按日期、录入时间倒序。"""
+    prefix = month.strftime("%Y-%m")
+    rows = [row for row in records if str(row.get("date", "")).startswith(prefix)]
+    rows.sort(key=lambda row: (str(row.get("date", "")), row.get("created", 0)), reverse=True)
+    return rows
+
+
 # ---------------------------------------------------------------- AI
 
 
 class AIError(Exception):
-    def __init__(self, message: str, detail: str = ""):
+    """给人看的 message + 给排查用的 detail + 可选 HTTP 状态码。"""
+
+    def __init__(self, message: str, detail: str = "", status: int = 0):
         super().__init__(message)
         self.detail = detail
+        self.status = status
 
 
-def _post_json(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
+# 这些状态码值得自动重试：服务端忙 / 网关抖动 / 限流
+RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_DELAYS = (2, 5)
+
+
+def _post_once(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -280,20 +358,48 @@ def _post_json(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict
             pass
         detail = f"HTTP {exc.code}\n{raw[:600]}"
         if exc.code == 401:
-            raise AIError("Key 不对或已失效，去设置里重新填", detail) from exc
+            raise AIError("Key 不对或已失效，去设置里重新填", detail, status=exc.code) from exc
         if exc.code == 402:
-            raise AIError("账户余额不足，去 platform.deepseek.com 充点钱", detail) from exc
+            raise AIError("账户余额不足，去 platform.deepseek.com 充点钱", detail, status=exc.code) from exc
         if exc.code == 429:
-            raise AIError("请求太频繁了，等几秒再发", detail) from exc
+            raise AIError("请求太频繁了，等几秒再发", detail, status=exc.code) from exc
         if 500 <= exc.code < 600:
-            raise AIError("DeepSeek 服务器出错了，稍后再试", detail) from exc
-        raise AIError(f"请求失败（HTTP {exc.code}）", detail) from exc
+            raise AIError("DeepSeek 服务器出错了，稍后再试", detail, status=exc.code) from exc
+        raise AIError(f"请求失败（HTTP {exc.code}）", detail, status=exc.code) from exc
     except urllib.error.URLError as exc:
         raise AIError("网络连不上，检查网络或 VPN", f"{exc}") from exc
     except TimeoutError as exc:
         raise AIError("等了太久没响应，检查网络或 VPN", f"{exc}") from exc
     except json.JSONDecodeError as exc:
         raise AIError("返回的不是 JSON", f"{exc}") from exc
+
+
+def _post_json(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
+    """发请求；遇到 429/5xx 自动重试两次，仍然不行才把错误抛给界面。"""
+    last: AIError | None = None
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            return _post_once(url, payload, api_key, timeout)
+        except AIError as exc:
+            last = exc
+            if exc.status not in RETRY_STATUS or attempt >= len(RETRY_DELAYS):
+                break
+            time.sleep(RETRY_DELAYS[attempt])
+    if last is None:  # 理论上不会发生
+        raise AIError("请求失败")
+    if last.status == 503:
+        raise AIError(
+            "DeepSeek 现在有点忙，自动重试 2 次也没成功，过一会儿再发",
+            last.detail,
+            status=last.status,
+        ) from last
+    if last.status == 429:
+        raise AIError(
+            "请求太频繁了，自动重试 2 次也没过，等半分钟再发",
+            last.detail,
+            status=last.status,
+        ) from last
+    raise last
 
 
 def _extract_json(text: str) -> dict:
@@ -320,6 +426,7 @@ def _normalize_items(data: dict, today: date) -> list[dict]:
     if not isinstance(raw_items, list):
         return []
     items: list[dict] = []
+    seen: set[tuple] = set()
     for raw in raw_items:
         if not isinstance(raw, dict):
             continue
@@ -338,6 +445,10 @@ def _normalize_items(data: dict, today: date) -> list[dict]:
             datetime.strptime(date_text, "%Y-%m-%d")
         except ValueError:
             date_text = today.isoformat()
+        key = (kind, amount, category, str(raw.get("note") or "").strip()[:24], date_text)
+        if key in seen:
+            continue
+        seen.add(key)
         items.append(
             {
                 "type": kind,
@@ -350,25 +461,43 @@ def _normalize_items(data: dict, today: date) -> list[dict]:
     return items
 
 
-def ai_parse(text: str, settings: dict, today: date | None = None) -> list[dict]:
+def record_messages(text: str, history: list[dict] | None, today: date) -> list[dict]:
+    """记账请求的消息列表：system + 最近几轮 + 本轮（带日期）。
+
+    记账模式只认 JSON，所以 system 用 SYSTEM_PROMPT，不用角色卡；
+    1a-2 的「自由聊天」会走 ChatController.build_messages(json_only=False)。
+    """
+    user_text = (
+        f"{text}\n\n今天是 {today.isoformat()}（{WEEKDAYS[today.weekday()]}）。"
+        "请按规定 JSON 输出。"
+    )
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for turn in history or []:
+        role = turn.get("role")
+        content = (turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_text})
+    return messages
+
+
+def ai_parse(
+    text: str,
+    settings: dict,
+    today: date | None = None,
+    history: list[dict] | None = None,
+) -> list[dict]:
     today = today or date.today()
     api_key = (settings.get("api_key") or "").strip()
     if not api_key:
         raise AIError("还没填 API Key，点右上角齿轮去填一个")
     base_url = (settings.get("base_url") or DEFAULT_BASE_URL).strip().rstrip("/")
     model = (settings.get("model") or DEFAULT_MODEL).strip()
-    user_text = (
-        f"{text}\n\n今天是 {today.isoformat()}（{WEEKDAYS[today.weekday()]}）。"
-        "请按规定 JSON 输出。"
-    )
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_text},
-        ],
+        "messages": record_messages(text, history, today),
         "temperature": 0,
-        "max_tokens": 900,
+        "max_tokens": int(settings.get("max_tokens") or 512),
         "thinking": {"type": "disabled"},
         "response_format": {"type": "json_object"},
     }
@@ -396,6 +525,372 @@ def ai_parse(text: str, settings: dict, today: date | None = None) -> list[dict]
     if not items:
         raise AIError("这句话里没认出金额", content[:600] or json.dumps(data, ensure_ascii=False)[:600])
     return items
+
+
+def _try_json_items(content: str, today: date) -> list[dict]:
+    """内容像 JSON 就试着拆出账目；不像或拆不出来都返回空列表（当作聊天）。"""
+    stripped = (content or "").strip()
+    if not stripped.startswith("{") and not stripped.startswith("```"):
+        return []
+    try:
+        return _normalize_items(_extract_json(stripped), today)
+    except Exception:  # noqa: BLE001 - 解析失败一律当聊天
+        return []
+
+
+QUERY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "query_records",
+        "description": "查账本。用户问某段时间、某个分类花了多少，或者问某笔钱花在哪时调用。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "start": {"type": "string", "description": "开始日期 YYYY-MM-DD，可空"},
+                "end": {"type": "string", "description": "结束日期 YYYY-MM-DD，可空"},
+                "category": {"type": "string", "description": "分类，可空"},
+                "keyword": {"type": "string", "description": "备注里的关键词，可空"},
+                "limit": {"type": "integer", "description": "最多返回几条，默认 20，最多 50"},
+            },
+        },
+    },
+}
+
+
+MEMORY_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "remember",
+        "description": "记住关于用户的一件长期有用的事（计划、习惯、称呼、重要日子）。只在用户透露了这类信息时调用，不要记一次性的账目。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "一句话，主语是用户，比如「下个月要交房租 2800」"},
+            },
+            "required": ["text"],
+        },
+    },
+}
+
+
+def query_records(
+    records: list[dict],
+    start: str | None = None,
+    end: str | None = None,
+    category: str | None = None,
+    keyword: str | None = None,
+    limit: int | str | None = 20,
+) -> list[dict]:
+    """按日期区间、分类、关键词过滤账目，新的在前。"""
+    rows = []
+    for row in records or []:
+        day = (row.get("date") or "")[:10]
+        if start and day < str(start)[:10]:
+            continue
+        if end and day > str(end)[:10]:
+            continue
+        if category and category not in ("", "全部") and (row.get("category") or "") != category:
+            continue
+        if keyword:
+            hay = f"{row.get('note') or ''} {row.get('category') or ''}"
+            if str(keyword) not in hay:
+                continue
+        rows.append(row)
+    rows.sort(key=lambda r: ((r.get("date") or ""), r.get("created") or 0), reverse=True)
+    try:
+        count = max(1, min(int(limit or 20), 50))
+    except (TypeError, ValueError):
+        count = 20
+    return rows[:count]
+
+
+def query_summary(rows: list[dict]) -> dict:
+    """把查到的账目压成模型看得懂的摘要，避免它自己算错。"""
+    expense = 0.0
+    income = 0.0
+    by_category: dict[str, float] = {}
+    for row in rows:
+        amount = float(row.get("amount") or 0)
+        if row.get("type") == "income":
+            income += amount
+        else:
+            expense += amount
+            name = row.get("category") or "未分类"
+            by_category[name] = round(by_category.get(name, 0.0) + amount, 2)
+    categories = [
+        {"category": name, "amount": amount}
+        for name, amount in sorted(by_category.items(), key=lambda kv: -kv[1])
+    ]
+    return {
+        "count": len(rows),
+        "expense": round(expense, 2),
+        "income": round(income, 2),
+        "by_category": categories,
+        "items": [
+            {
+                "date": row.get("date"),
+                "type": row.get("type"),
+                "amount": row.get("amount"),
+                "category": row.get("category") or "未分类",
+                "note": row.get("note") or "",
+            }
+            for row in rows[:20]
+        ],
+    }
+
+
+def _api_context(settings: dict) -> tuple[str, str, str, str]:
+    api_key = (settings.get("api_key") or "").strip()
+    if not api_key:
+        raise AIError("还没填 API Key，点右上角齿轮去填一个")
+    base_url = (settings.get("base_url") or DEFAULT_BASE_URL).strip().rstrip("/")
+    model = (settings.get("chat_model") or settings.get("model") or DEFAULT_MODEL).strip()
+    persona = (settings.get("persona") or DEFAULT_PERSONA).strip()
+    return api_key, base_url, model, persona
+
+
+def chat_messages(
+    text: str,
+    settings: dict,
+    today: date,
+    history: list[dict] | None = None,
+) -> list[dict]:
+    """system(角色卡+聊天规则+记忆) + 历史 + 本轮（注明今天几号）。"""
+    api_key, base_url, model, persona = _api_context(settings)
+    system = f"{persona}\n\n{CHAT_SYSTEM_PROMPT}"
+    lines = memory_lines(settings)
+    if lines:
+        system += "\n\n你记得关于用户的事（自然地用，不要逐条复述）：\n" + "\n".join(lines)
+    messages = [{"role": "system", "content": system}]
+    for turn in history or []:
+        role = turn.get("role")
+        content = (turn.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content})
+    messages.append(
+        {"role": "user", "content": f"{text}\n\n今天是 {today.isoformat()}（{WEEKDAYS[today.weekday()]}）。"}
+    )
+    return messages
+
+
+def _finalize(content: str, data: dict, today: date) -> tuple[str, list[dict]]:
+    """把模型的最后一段输出归成 (聊天文字, 账目)。"""
+    items = _try_json_items(content, today)
+    if items:
+        return "", items
+    stripped = (content or "").strip()
+    if stripped.startswith("{") or stripped.startswith("```"):
+        raise AIError("这句话里没认出金额", stripped[:600])
+    if not stripped:
+        raise AIError("模型没说话", json.dumps(data, ensure_ascii=False)[:600])
+    return stripped, []
+
+
+def ai_chat(
+    text: str,
+    settings: dict,
+    today: date | None = None,
+    history: list[dict] | None = None,
+) -> tuple[str, list[dict]]:
+    """一句输入 → (回复文字, 账目列表)；不查账、不带工具。"""
+    today = today or date.today()
+    api_key, base_url, model, persona = _api_context(settings)
+    payload = {
+        "model": model,
+        "messages": chat_messages(text, settings, today, history),
+        "temperature": float(settings.get("temperature_chat") or 0.7),
+        "max_tokens": int(settings.get("max_tokens") or 512),
+        "thinking": {"type": "disabled"},
+    }
+    data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+    try:
+        content = data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise AIError("返回格式不对", json.dumps(data, ensure_ascii=False)[:600])
+    return _finalize(content, data, today)
+
+
+# ---------------------------------------------------------------- 花费
+# 每次请求按官方单价折算成钱，逐月累计；只在超过用户设的阈值时提醒一次。
+
+USAGE_FILE = os.path.join(DATA_DIR, "usage.json")
+
+PRICING = {
+    "deepseek-flash": {"in": 1.0, "hit": 0.2, "out": 4.0},
+    "deepseek-v4-pro": {"in": 4.5, "hit": 0.45, "out": 13.5},
+}
+DEFAULT_PRICE = {"in": 1.0, "hit": 0.2, "out": 4.0}
+
+
+def load_usage() -> dict:
+    raw = load_json(USAGE_FILE, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "month": str(raw.get("month") or ""),
+        "total": float(raw.get("total") or 0.0),
+        "count": int(raw.get("count") or 0),
+        "alerts": dict(raw.get("alerts") or {}),
+    }
+
+
+def save_usage(state: dict) -> None:
+    save_json(USAGE_FILE, state)
+
+
+def _fmt_money(value: float) -> str:
+    """阈值可能是 0.002 这种小钱，按实际大小决定保留几位。"""
+    if value >= 1:
+        return f"{value:.2f}"
+    if value >= 0.01:
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
+def usage_hint(state: dict) -> str:
+    """设置页里那行小字：本月用了几次、花了多少。"""
+    month = date.today().strftime("%Y-%m")
+    if state.get("month") != month or not state.get("count"):
+        return "本月用量：还没有记录（每次回复按 token 折算约 ¥0.001～0.01）"
+    return f"本月用量：{state['count']} 次 · ¥{state['total']:.3f}"
+
+
+def call_cost(model: str, usage: dict) -> float:
+    """按 token 用量折算成人民币。"""
+    price = PRICING.get((model or "").strip(), DEFAULT_PRICE)
+    prompt = float(usage.get("prompt_tokens") or 0)
+    hit = float(usage.get("prompt_cache_hit_tokens") or 0)
+    miss = max(0.0, prompt - hit)
+    completion = float(usage.get("completion_tokens") or 0)
+    return (miss * price["in"] + hit * price["hit"] + completion * price["out"]) / 1_000_000
+
+
+def record_call(data: dict, settings: dict) -> dict:
+    """记一次调用的花费，返回 {cost, month_total, alert}；alert 为空表示不打扰。"""
+    usage = (data or {}).get("usage") or {}
+    state = load_usage()
+    if not usage:
+        return {"cost": 0.0, "month_total": state["total"], "alert": ""}
+    model = str((data or {}).get("model") or settings.get("chat_model") or settings.get("model") or DEFAULT_MODEL)
+    cost = call_cost(model, usage)
+    today = date.today()
+    month_key = today.strftime("%Y-%m")
+    if state["month"] != month_key:
+        state = {"month": month_key, "total": 0.0, "count": 0, "alerts": {}}
+    total = round(state["total"] + cost, 6)
+    state["total"] = total
+    state["count"] += 1
+
+    keep_from = (today - timedelta(days=3)).isoformat()
+    alerts = {k: v for k, v in state["alerts"].items() if k >= keep_from}
+    day_key = today.isoformat()
+    fired = alerts.get(day_key) or []
+
+    message = ""
+    single = float(settings.get("alert_single") or 0)
+    monthly = float(settings.get("alert_month") or 0)
+    if single > 0 and cost > single and "single" not in fired:
+        message = f"这次回复花了 ¥{cost:.3f}，超过你设的 ¥{_fmt_money(single)}。"
+        fired.append("single")
+    if monthly > 0 and total > monthly and "month" not in fired:
+        message += ("另外，" if message else "") + f"这个月累计 ¥{total:.3f}，超过你设的 ¥{_fmt_money(monthly)}。"
+        fired.append("month")
+    alerts[day_key] = fired
+    state["alerts"] = alerts
+    save_usage(state)
+    return {"cost": cost, "month_total": total, "alert": message}
+
+
+def _note_usage(data: dict, settings: dict, on_usage) -> None:
+    if on_usage is None:
+        return
+    try:
+        info = record_call(data, settings)
+    except Exception:  # noqa: BLE001 - 记账失败不该影响对话
+        return
+    if info.get("alert"):
+        on_usage(info)
+
+
+def ai_ask(
+    text: str,
+    settings: dict,
+    records: list[dict],
+    today: date | None = None,
+    history: list[dict] | None = None,
+    on_usage=None,
+) -> tuple[str, list[dict]]:
+    """带 query_records 工具的对话：模型可以主动查账再回答。
+
+    最多往返 3 轮工具；之后强制收尾，不再给工具。
+    """
+    today = today or date.today()
+    api_key, base_url, model, persona = _api_context(settings)
+    messages = chat_messages(text, settings, today, history)
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(settings.get("temperature_chat") or 0.7),
+        "max_tokens": int(settings.get("max_tokens") or 512),
+        "thinking": {"type": "disabled"},
+        "tools": [QUERY_TOOL] + ([MEMORY_TOOL] if settings.get("memory_enabled", True) else []),
+        "tool_choice": "auto",
+    }
+    for _round in range(3):
+        data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+        _note_usage(data, settings, on_usage)
+        try:
+            message = data["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            raise AIError("返回格式不对", json.dumps(data, ensure_ascii=False)[:600])
+        calls = message.get("tool_calls") or []
+        if not calls:
+            return _finalize(message.get("content") or "", data, today)
+        messages.append(
+            {
+                "role": "assistant",
+                "content": message.get("content") or "",
+                "tool_calls": calls,
+            }
+        )
+        for call in calls:
+            function = call.get("function") or {}
+            name = function.get("name") or ""
+            try:
+                args = json.loads(function.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            if name == "query_records":
+                rows = query_records(
+                    records,
+                    start=args.get("start"),
+                    end=args.get("end"),
+                    category=args.get("category"),
+                    keyword=args.get("keyword"),
+                    limit=args.get("limit"),
+                )
+                result = query_summary(rows)
+            elif name == "remember":
+                result = remember(args.get("text") or "")
+            else:
+                result = {"error": f"没有这个工具：{name}"}
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.get("id") or name,
+                    "content": json.dumps(result, ensure_ascii=False)[:1500],
+                }
+            )
+        payload["messages"] = messages
+    payload.pop("tools", None)
+    payload.pop("tool_choice", None)
+    data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+    _note_usage(data, settings, on_usage)
+    try:
+        content = data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError):
+        raise AIError("返回格式不对", json.dumps(data, ensure_ascii=False)[:600])
+    return _finalize(content, data, today)
 
 
 def test_key(settings: dict) -> str:
@@ -430,6 +925,22 @@ class Msg:
     saved: bool = False
     pending: bool = False
     ts: str = ""
+    kind: str = ""               # 留空则自动判断：user / pending / error / records / chat
+
+    @property
+    def resolved_kind(self) -> str:
+        """气泡类型。显式指定优先，否则按 role/pending/items 推断。"""
+        if self.kind:
+            return self.kind
+        if self.role == "user":
+            return "user"
+        if self.pending:
+            return "pending"
+        if self.role == "error":
+            return "error"
+        if self.items:
+            return "records"
+        return "chat"
 
     def to_dict(self) -> dict:
         return {
@@ -440,6 +951,7 @@ class Msg:
             "retry": self.retry,
             "saved": self.saved,
             "ts": self.ts,
+            "kind": self.kind,
         }
 
     @classmethod
@@ -452,6 +964,7 @@ class Msg:
             retry=str(data.get("retry") or ""),
             saved=bool(data.get("saved")),
             ts=str(data.get("ts") or ""),
+            kind=str(data.get("kind") or ""),
         )
 
 
@@ -517,6 +1030,145 @@ def backup_hint(exported_at: str) -> str:
     return f"上次自动备份：{exported_at.replace('T', ' ')[:16]}"
 
 
+# ---------------------------------------------------------------- 记忆
+# 只存「值得长期记住的一句话」，每轮按条数上限带进 prompt；不存原始聊天记录。
+
+
+def load_memory() -> list[dict]:
+    raw = load_json(MEMORY_FILE, [])
+    if isinstance(raw, dict):
+        raw = raw.get("items") or []
+    return [row for row in raw if isinstance(row, dict) and (row.get("text") or "").strip()]
+
+
+def save_memory(entries: list[dict]) -> None:
+    """档案最多留 200 条，摘要最多留 20 段。"""
+    facts = [row for row in entries if row.get("kind", "fact") == "fact"][-200:]
+    digests = [row for row in entries if row.get("kind") == "digest"][-20:]
+    save_json(MEMORY_FILE, facts + digests)
+
+
+def remember(text: str, settings: dict | None = None) -> dict:
+    """记下一句话；完全重复的不重复记。"""
+    text = (text or "").strip()[:120]
+    if not text:
+        return {"ok": False, "reason": "空内容"}
+    entries = load_memory()
+    if any((row.get("text") or "").strip() == text for row in entries):
+        return {"ok": True, "duplicate": True}
+    entries.append(
+        {
+            "id": uuid.uuid4().hex[:8],
+            "text": text,
+            "created": datetime.now().isoformat(timespec="seconds"),
+        }
+    )
+    save_memory(entries)
+    return {"ok": True}
+
+
+def memory_lines(settings: dict) -> list[str]:
+    """拼成 system 里的几行：档案若干条 + 最近一段摘要（有的话）。"""
+    if not settings.get("memory_enabled", True):
+        return []
+    entries = load_memory()
+    limit = int(settings.get("profile_limit") or 20)
+    facts = [row for row in entries if row.get("kind", "fact") == "fact"]
+    digests = [row for row in entries if row.get("kind") == "digest"]
+    lines = [f"- {row['text']}" for row in facts[-max(1, limit):]]
+    if digests:
+        lines.append(f"（最近的聊天摘要）{digests[-1].get('text') or ''}")
+    return lines
+
+
+DIGEST_PROMPT = (
+    "把下面几轮聊天压缩成一段中文备忘。只保留以后还用得上的：计划、偏好、习惯、"
+    "重要的人和事、以及当时的状态。不要评价，不要罗列账目数字，不要写「用户说」这类转述。"
+)
+
+
+def summarize_recent(messages: list, settings: dict) -> dict | None:
+    """从上次摘要之后算起，够轮数就生成一段摘要；不够或失败返回 None。"""
+    if not settings.get("memory_enabled", True):
+        return None
+    every = max(2, int(settings.get("summary_every") or 12))
+    entries = load_memory()
+    digests = [row for row in entries if row.get("kind") == "digest"]
+    cutoff = (digests[-1].get("created") or "") if digests else ""
+    recent = [
+        msg
+        for msg in messages
+        if msg.resolved_kind in ("user", "chat")
+        and msg.text.strip()
+        and (msg.ts or "") > cutoff
+    ]
+    user_turns = [msg for msg in recent if msg.resolved_kind == "user"]
+    if len(user_turns) < every:
+        return None
+
+    lines = []
+    for msg in recent[-40:]:
+        who = "我" if msg.resolved_kind == "user" else "它"
+        lines.append(f"{who}：{msg.text.strip()[:120]}")
+    limit_chars = max(40, int(settings.get("summary_len") or 200))
+
+    api_key, base_url, model, persona = _api_context(settings)
+    payload = {
+        "model": settings.get("model") or model,
+        "messages": [
+            {
+                "role": "system",
+                "content": DIGEST_PROMPT + f"不超过 {limit_chars} 字，直接给正文。",
+            },
+            {"role": "user", "content": "\n".join(lines)},
+        ],
+        "temperature": 0.3,
+        "max_tokens": min(300, int(settings.get("max_tokens") or 512)),
+        "thinking": {"type": "disabled"},
+    }
+    data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+    try:
+        record_call(data, settings)
+    except Exception:  # noqa: BLE001 - 记账失败不影响摘要
+        pass
+    try:
+        summary = (data["choices"][0]["message"].get("content") or "").strip()
+    except (KeyError, IndexError, TypeError):
+        return None
+    if not summary:
+        return None
+
+    stamps = [msg.ts for msg in recent if msg.ts]
+    entry = {
+        "id": uuid.uuid4().hex[:8],
+        "kind": "digest",
+        "text": summary[:limit_chars],
+        "range": f"{stamps[0][:16]}~{stamps[-1][:16]}" if stamps else "",
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "turns": len(user_turns),
+    }
+    entries.append(entry)
+    save_memory(entries)
+    return entry
+
+
+def forget_memory(entry_id: str) -> bool:
+    """删掉一条记忆；找不到就返回 False。"""
+    entries = load_memory()
+    kept = [row for row in entries if row.get("id") != entry_id]
+    if len(kept) == len(entries):
+        return False
+    save_memory(kept)
+    return True
+
+
+def clear_memory() -> int:
+    """清空全部记忆，返回清掉了几条。"""
+    count = len(load_memory())
+    save_memory([])
+    return count
+
+
 def apply_import(records: list[dict], items: list[dict], merge: bool) -> list[dict]:
     """合并（按 id 去重）或覆盖，返回新的账本列表。"""
     if not merge:
@@ -529,6 +1181,206 @@ def apply_import(records: list[dict], items: list[dict], merge: bool) -> list[di
         known.add(item.get("id"))
         merged.append(item)
     return merged
+
+
+# ---------------------------------------------------------------- 会话（3.0）
+# 约定：一轮对话「发什么、收到后怎么变成消息」都由这里决定，
+# 视图只负责把 Msg 画出来。现在是骨架：只组装 prompt、不发起请求，
+# 1a 步再把 ask() 接上网络与工具。
+
+
+# ---------------------------------------------------------------- 主动消息
+# 到点说一句；模板不花钱，一天最多 2 次，同一天同一个点只触发一次。
+
+PROACTIVE_FILE = os.path.join(DATA_DIR, "proactive.json")
+
+PROACTIVE_TEMPLATES = [
+    "今天还没记账，晚上要花的那笔别忘了。",
+    "账本挺安静的，今天有要记的吗？",
+    "这个点提醒你一下：该记账了。",
+]
+
+
+def load_proactive() -> dict:
+    raw = load_json(PROACTIVE_FILE, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "date": str(raw.get("date") or ""),
+        "fired": list(raw.get("fired") or []),
+        "count": int(raw.get("count") or 0),
+    }
+
+
+def save_proactive(state: dict) -> None:
+    save_json(PROACTIVE_FILE, state)
+
+
+def parse_times(text: str) -> list[str]:
+    """「9:00, 21:30」→ ['09:00', '21:30']；写错的部分直接忽略。"""
+    times = []
+    for part in str(text or "").replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        hour_text, _sep, minute_text = part.partition(":")
+        try:
+            hour = int(hour_text)
+            minute = int(minute_text or 0)
+        except ValueError:
+            continue
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            times.append(f"{hour:02d}:{minute:02d}")
+    return sorted(set(times))
+
+
+class Proactive:
+    """到点主动说话：先按模板，用户选了「让模型写」才花 token。"""
+
+    def __init__(self, app: "App"):
+        self.app = app
+
+    def due(self, now: datetime) -> str:
+        settings = self.app.settings
+        if not settings.get("proactive_enabled"):
+            return ""
+        times = parse_times(settings.get("proactive_time"))
+        if not times:
+            return ""
+        today = now.strftime("%Y-%m-%d")
+        state = load_proactive()
+        if state["date"] != today:
+            state = {"date": today, "fired": [], "count": 0}
+        if state["count"] >= 2:
+            return ""
+        clock = now.strftime("%H:%M")
+        if clock not in times or clock in state["fired"]:
+            return ""
+        state["fired"].append(clock)
+        if settings.get("proactive_skip_if_logged") and self.logged_today(today):
+            save_proactive(state)
+            return ""
+        state["count"] += 1
+        save_proactive(state)
+        return self.line(today)
+
+    def logged_today(self, today: str) -> bool:
+        return any((row.get("date") or "")[:10] == today for row in self.app.records)
+
+    def line(self, today: str) -> str:
+        if self.app.settings.get("proactive_source") == "model":
+            try:
+                return self.model_line(today)
+            except Exception:  # noqa: BLE001 - 模型不行就退回模板
+                pass
+        return self.template_line(today)
+
+    def template_line(self, today: str) -> str:
+        rows = [r for r in self.app.records if (r.get("date") or "")[:10] == today]
+        if rows:
+            totals: dict[str, float] = {}
+            for row in rows:
+                if row.get("type") == "income":
+                    continue
+                name = row.get("category") or "未分类"
+                totals[name] = round(totals.get(name, 0.0) + float(row.get("amount") or 0), 2)
+            if totals:
+                top = max(totals.items(), key=lambda kv: kv[1])[0]
+                return f"今天记了 {len(rows)} 笔，{top}又占大头。"
+            return f"今天记了 {len(rows)} 笔，挺齐整。"
+        month = today[:7]
+        spent = sum(
+            float(r.get("amount") or 0)
+            for r in self.app.records
+            if (r.get("date") or "")[:7] == month and r.get("type") != "income"
+        )
+        if spent:
+            return f"这几天没动静，这个月已经花了 ¥{spent:.0f}。"
+        return PROACTIVE_TEMPLATES[0]
+
+    def model_line(self, today: str) -> str:
+        settings = self.app.settings
+        api_key, base_url, model, persona = _api_context(settings)
+        count = len([r for r in self.app.records if (r.get("date") or "")[:10] == today])
+        prompt = f"现在提醒用户记账。只回一句话，不超过 20 个字，不要客套。今天是 {today}，今天已记 {count} 笔。"
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": persona},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.8,
+            "max_tokens": min(80, int(settings.get("max_tokens") or 512)),
+            "thinking": {"type": "disabled"},
+        }
+        data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+        try:
+            record_call(data, settings)
+        except Exception:  # noqa: BLE001 - 花费记账失败不影响提醒
+            pass
+        line = (data["choices"][0]["message"].get("content") or "").strip()
+        if not line:
+            raise AIError("空回复")
+        return line[:60]
+
+
+class ChatController:
+    """把用户一句话变成一次请求，再把结果变成 Msg。
+
+    - ``build_messages()``：这一轮要发给模型的消息列表（纯函数，便于测试）
+    - ``system_prompt()``：角色卡 + 记账规则
+    - ``history()``：最近 N 轮对话（N 来自设置里的「带最近几轮对话」）
+    - ``records_message()``：把解析出的账目包成聊天里的草稿消息
+    """
+
+    def __init__(self, app: "App"):
+        self.app = app
+
+    def system_prompt(self) -> str:
+        persona = (self.app.settings.get("persona") or DEFAULT_PERSONA).strip()
+        return f"{persona}\n\n{SYSTEM_PROMPT}"
+
+    def history(self) -> list[dict]:
+        turns = int(self.app.settings.get("history_turns") or 4)
+        limit = max(turns, 1) * 2
+        picked: list[dict] = []
+        for msg in reversed(self.app.messages):
+            kind = msg.resolved_kind
+            if kind == "user" and msg.text.strip():
+                picked.append({"role": "user", "content": msg.text.strip()})
+            elif kind == "records" and msg.items:
+                picked.append({"role": "assistant", "content": self.describe_items(msg.items)})
+            elif kind == "chat" and msg.text.strip():
+                picked.append({"role": "assistant", "content": msg.text.strip()})
+            if len(picked) >= limit:
+                break
+        return list(reversed(picked))
+
+    def build_messages(self, text: str, json_only: bool = False) -> list[dict]:
+        """1a-2 的自由聊天用 json_only=False；记账用 record_messages。"""
+        if json_only:
+            return record_messages(text, self.history(), date.today())
+        messages = [{"role": "system", "content": self.system_prompt()}]
+        messages.extend(self.history())
+        messages.append(
+            {"role": "user", "content": f"{text.strip()}\n\n今天是 {today_str()}。"}
+        )
+        return messages
+
+    @staticmethod
+    def describe_items(items: list[dict]) -> str:
+        """把已记的账目说成一句给模型看的话，避免它把上一轮的账再记一遍。"""
+        parts = []
+        for item in items:
+            mark = "收入" if item.get("type") == "income" else "支出"
+            note = (item.get("note") or "").strip()
+            amount = item.get("amount") or 0
+            parts.append(f"{mark} {amount:g} 元 {item.get('category') or '未分类'}{('·' + note) if note else ''}")
+        return "已记账：" + "；".join(parts)
+
+    @staticmethod
+    def records_message(items: list[dict], reply: str = "") -> "Msg":
+        return Msg(role="ai", text=reply, items=items, kind="records")
 
 
 # ---------------------------------------------------------------- 界面层
@@ -572,104 +1424,138 @@ class ChatView:
         return max(220, int(width * 0.78))
 
     def build_bubble(self, index: int, msg: Msg) -> ft.Control:
-        if msg.role == "user":
-            return ft.Row(
-                key=f"m{id(msg)}",
-                vertical_alignment=ft.CrossAxisAlignment.START,
-                controls=[
-                    ft.Container(expand=True),
-                    ft.Container(
-                        content=ft.Text(msg.text, size=14, color=ft.Colors.WHITE),
-                        bgcolor=PRIMARY,
-                        padding=ft.Padding(12, 8, 12, 8),
-                        border_radius=14,
-                        max_width=self.bubble_max_width(),
+        """按消息类型分发到对应的气泡画法，加新类型只需在下面加一个分支。"""
+        kind = msg.resolved_kind
+        if kind == "user":
+            return self.bubble_user(msg)
+        if kind == "pending":
+            return self.bubble_pending(msg)
+        if kind == "error":
+            return self.bubble_error(msg)
+        if kind == "records":
+            return self.bubble_records(index, msg)
+        if kind == "notice":
+            return self.bubble_notice(msg)
+        return self.bubble_chat(msg)
+
+    def bubble_user(self, msg: Msg) -> ft.Control:
+        return ft.Row(
+            key=f"m{id(msg)}",
+            vertical_alignment=ft.CrossAxisAlignment.START,
+            controls=[
+                ft.Container(expand=True),
+                ft.Container(
+                    content=ft.Text(msg.text, size=14, color=ft.Colors.WHITE),
+                    bgcolor=PRIMARY,
+                    padding=ft.Padding(12, 8, 12, 8),
+                    border_radius=14,
+                    max_width=self.bubble_max_width(),
+                ),
+            ],
+        )
+
+    def bubble_pending(self, msg: Msg) -> ft.Control:
+        return ft.Row(
+            key=f"m{id(msg)}",
+            controls=[
+                ft.Container(
+                    content=ft.Row(
+                        [
+                            ft.ProgressRing(width=14, height=14, stroke_width=2, color=ft.Colors.GREY_500),
+                            ft.Text("正在记账…", size=12, color=ft.Colors.GREY_600),
+                        ],
+                        spacing=8,
+                    ),
+                    padding=ft.Padding(12, 8, 12, 8),
+                )
+            ],
+        )
+
+    def bubble_error(self, msg: Msg) -> ft.Control:
+        return ft.Container(
+            key=f"m{id(msg)}",
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.GREY_600),
+                            ft.Text(msg.text or "出错了", size=13, color=ft.Colors.GREY_800, expand=True),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                    ),
+                    self.muted_detail(msg.detail),
+                    ft.Row(
+                        [
+                            ft.TextButton(
+                                "重试",
+                                icon=ft.Icons.REFRESH,
+                                on_click=lambda _e, text=msg.retry: self.app.on_retry(text),
+                            )
+                        ],
+                        spacing=0,
                     ),
                 ],
-            )
+                spacing=6,
+            ),
+            bgcolor=ft.Colors.GREY_100,
+            padding=ft.Padding(12, 10, 12, 6),
+            border_radius=14,
+            max_width=self.bubble_max_width() + 24,
+        )
 
-        if msg.pending:
-            return ft.Row(
-                key=f"m{id(msg)}",
-                controls=[
-                    ft.Container(
-                        content=ft.Row(
-                            [
-                                ft.ProgressRing(width=14, height=14, stroke_width=2, color=ft.Colors.GREY_500),
-                                ft.Text("正在记账…", size=12, color=ft.Colors.GREY_600),
-                            ],
-                            spacing=8,
-                        ),
-                        padding=ft.Padding(12, 8, 12, 8),
-                    )
-                ],
+    def bubble_records(self, index: int, msg: Msg) -> ft.Control:
+        titles = "、".join(dict.fromkeys(i.get("category", "其他") for i in msg.items))
+        controls: list[ft.Control] = [
+            ft.Text(
+                f"{'已记账' if msg.saved else '拆出'} {len(msg.items)} 笔 · {titles}",
+                size=13,
+                weight=ft.FontWeight.BOLD,
             )
-
-        if msg.role == "error":
-            return ft.Container(
-                key=f"m{id(msg)}",
-                content=ft.Column(
-                    [
-                        ft.Row(
-                            [
-                                ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.GREY_600),
-                                ft.Text(msg.text or "出错了", size=13, color=ft.Colors.GREY_800, expand=True),
-                            ],
-                            spacing=6,
-                            vertical_alignment=ft.CrossAxisAlignment.START,
-                        ),
-                        self.muted_detail(msg.detail),
-                        ft.Row(
-                            [
-                                ft.TextButton(
-                                    "重试",
-                                    icon=ft.Icons.REFRESH,
-                                    on_click=lambda _e, text=msg.retry: self.app.on_retry(text),
-                                )
-                            ],
-                            spacing=0,
-                        ),
-                    ],
-                    spacing=6,
-                ),
-                bgcolor=ft.Colors.GREY_100,
-                padding=ft.Padding(12, 10, 12, 6),
-                border_radius=14,
-                max_width=self.bubble_max_width() + 24,
+        ]
+        for item_index, item in enumerate(msg.items):
+            controls.append(self.build_draft_editor(index, item_index, item, msg.saved))
+        controls.append(
+            ft.Row(
+                [
+                    ft.Container(expand=True),
+                    ft.FilledButton(
+                        f"已保存 {len(msg.items)} 笔" if msg.saved else f"保存这 {len(msg.items)} 笔",
+                        height=38,
+                        disabled=msg.saved,
+                        on_click=lambda _e, i=index: self.app.on_save(i),
+                    ),
+                ]
             )
-
-        # AI 气泡
-        controls: list[ft.Control] = []
-        if msg.items:
-            titles = "、".join(dict.fromkeys(i.get("category", "其他") for i in msg.items))
-            controls.append(
-                ft.Text(
-                    f"{'已记账' if msg.saved else '拆出'} {len(msg.items)} 笔 · {titles}",
-                    size=13,
-                    weight=ft.FontWeight.BOLD,
-                )
-            )
-            for item_index, item in enumerate(msg.items):
-                controls.append(self.build_draft_editor(index, item_index, item, msg.saved))
-            controls.append(
-                ft.Row(
-                    [
-                        ft.Container(expand=True),
-                        ft.FilledButton(
-                            f"已保存 {len(msg.items)} 笔" if msg.saved else f"保存这 {len(msg.items)} 笔",
-                            height=38,
-                            disabled=msg.saved,
-                            on_click=lambda _e, i=index: self.app.on_save(i),
-                        ),
-                    ]
-                )
-            )
-        else:
-            controls.append(ft.Text(msg.text or "好的", size=13))
-
+        )
         return ft.Container(
             key=f"m{id(msg)}",
             content=ft.Column(controls, spacing=8),
+            bgcolor=ft.Colors.GREY_100,
+            padding=ft.Padding(12, 10, 12, 10),
+            border_radius=14,
+            max_width=self.bubble_max_width() + 24,
+        )
+
+    def bubble_notice(self, msg: Msg) -> ft.Control:
+        """花费提醒：比聊天更轻，只有一行小字，不抢注意力。"""
+        return ft.Container(
+            key=f"m{id(msg)}",
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.INFO_OUTLINE, size=13, color=ft.Colors.GREY_500),
+                    ft.Text(msg.text, size=11, color=ft.Colors.GREY_600, expand=True),
+                ],
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.START,
+            ),
+            padding=ft.Padding(12, 2, 12, 2),
+        )
+
+    def bubble_chat(self, msg: Msg) -> ft.Control:
+        return ft.Container(
+            key=f"m{id(msg)}",
+            content=ft.Column([ft.Text(msg.text or "好的", size=13)], spacing=8),
             bgcolor=ft.Colors.GREY_100,
             padding=ft.Padding(12, 10, 12, 10),
             border_radius=14,
@@ -771,17 +1657,41 @@ class ChatView:
     # -------------------------------------------------------- 发送 / 重试 / 保存
 
 
-class ListView:
-    """明细页：按月分天列出账目，负责月份切换。"""
+class MonthView:
+    """带月份切换的视图基类：明细页和统计页共用。"""
 
     def __init__(self, app: "App"):
         self.app = app
 
     def month_records(self) -> list[dict]:
-        prefix = self.app.month.strftime("%Y-%m")
-        rows = [r for r in self.app.records if str(r.get("date", "")).startswith(prefix)]
-        rows.sort(key=lambda r: (str(r.get("date", "")), r.get("created", 0)), reverse=True)
-        return rows
+        return month_rows(self.app.records, self.app.month)
+
+    def build_month_bar(self) -> ft.Control:
+        label = self.app.month.strftime("%Y 年 %m 月")
+        return ft.Row(
+            [
+                ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, on_click=lambda _e: self.shift_month(-1)),
+                ft.Text(label, size=14, weight=ft.FontWeight.BOLD),
+                ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, on_click=lambda _e: self.shift_month(1)),
+                ft.Container(expand=True),
+                ft.Text(f"{len(self.month_records())} 笔", size=12, color=ft.Colors.GREY_600),
+            ]
+        )
+
+    def shift_month(self, delta: int) -> None:
+        year, month = self.app.month.year, self.app.month.month + delta
+        while month < 1:
+            month += 12
+            year -= 1
+        while month > 12:
+            month -= 12
+            year += 1
+        self.app.month = date(year, month, 1)
+        self.app.refresh()
+
+
+class ListView(MonthView):
+    """明细页：按月分天列出账目，月份切换复用 MonthView。"""
 
     def build_list(self) -> ft.Control:
         controls: list[ft.Control] = [self.build_month_bar()]
@@ -829,29 +1739,6 @@ class ListView:
         return ft.ListView(controls=controls, expand=True, spacing=8,
                            padding=ft.Padding(12, 6, 12, 12))
 
-    def build_month_bar(self) -> ft.Control:
-        label = self.app.month.strftime("%Y 年 %m 月")
-        return ft.Row(
-            [
-                ft.IconButton(icon=ft.Icons.CHEVRON_LEFT, on_click=lambda _e: self.shift_month(-1)),
-                ft.Text(label, size=14, weight=ft.FontWeight.BOLD),
-                ft.IconButton(icon=ft.Icons.CHEVRON_RIGHT, on_click=lambda _e: self.shift_month(1)),
-                ft.Container(expand=True),
-                ft.Text(f"{len(self.month_records())} 笔", size=12, color=ft.Colors.GREY_600),
-            ]
-        )
-
-    def shift_month(self, delta: int) -> None:
-        year, month = self.app.month.year, self.app.month.month + delta
-        while month < 1:
-            month += 12
-            year -= 1
-        while month > 12:
-            month -= 12
-            year += 1
-        self.app.month = date(year, month, 1)
-        self.app.refresh()
-
     def build_record_row(self, row: dict) -> ft.Control:
         is_income = row.get("type") == "income"
         color = INCOME_COLOR if is_income else EXPENSE_COLOR
@@ -885,11 +1772,8 @@ class ListView:
     # -------------------------------------------------------- 统计
 
 
-class StatsView:
+class StatsView(MonthView):
     """统计页：本月概览、分类占比、最贵一笔、近半年趋势。"""
-
-    def __init__(self, app: "App"):
-        self.app = app
 
     def build_stats(self) -> ft.Control:
         rows = self.month_records()
@@ -972,11 +1856,12 @@ class StatsView:
             content=ft.Column(
                 [
                     ft.Text(label, size=11, color=ft.Colors.GREY_600),
-                    ft.Text(value, size=15, weight=ft.FontWeight.BOLD, color=color),
+                    ft.Text(value, size=13, weight=ft.FontWeight.BOLD, color=color,
+                            no_wrap=True, max_lines=1),
                 ],
                 spacing=2,
             ),
-            padding=10,
+            padding=ft.Padding(10, 8, 10, 8),
             border_radius=12,
             bgcolor=ft.Colors.with_opacity(0.06, color),
             expand=True,
@@ -1023,9 +1908,56 @@ class Dialogs:
     def __init__(self, app: "App"):
         self.app = app
 
+    def show_sheet(self, title: str, body: ft.Control, footer: ft.Control) -> None:
+        """底部面板：手机上比弹窗宽松，键盘弹出也不会把内容挤爆。"""
+        page = self.app.page
+
+        def close(_e=None) -> None:
+            page.pop_dialog()
+
+        sheet = ft.BottomSheet(
+            show_drag_handle=True,
+            draggable=True,
+            use_safe_area=True,
+            content=ft.Container(
+                height=self.app.sheet_height(),
+                padding=ft.Padding(16, 2, 16, 12),
+                content=ft.Column(
+                    [
+                        ft.Row(
+                            [
+                                ft.Text(title, size=18, weight=ft.FontWeight.BOLD),
+                                ft.Container(expand=True),
+                                ft.IconButton(ft.Icons.CLOSE, tooltip="关闭", on_click=close),
+                            ]
+                        ),
+                        ft.Container(content=body, expand=True,
+                                     padding=ft.Padding(0, 6, 0, 4)),
+                        footer,
+                    ],
+                    spacing=8,
+                    tight=True,
+                ),
+            ),
+        )
+        page.show_dialog(sheet)
+
+    def _footer(self, save_label: str, on_save, on_delete=None) -> ft.Control:
+        page = self.app.page
+        controls: list[ft.Control] = []
+        if on_delete is not None:
+            controls.append(ft.TextButton("删除", on_click=on_delete,
+                                          style=ft.ButtonStyle(color=ft.Colors.RED_400)))
+        controls += [
+            ft.Container(expand=True),
+            ft.TextButton("取消", on_click=lambda _e: page.pop_dialog()),
+            ft.FilledButton(save_label, on_click=on_save, height=42),
+        ]
+        return ft.Row(controls, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
     def open_add(self) -> None:
         amount_field = ft.TextField(
-            label="金额", keyboard_type=ft.KeyboardType.NUMBER, autofocus=True,
+            label="金额", keyboard_type=ft.KeyboardType.NUMBER,
             border=ft.OutlineInputBorder(border_radius=10),
         )
         category_dropdown = ft.Dropdown(
@@ -1036,8 +1968,7 @@ class Dialogs:
         note_field = ft.TextField(label="备注（可以不填）", border=ft.OutlineInputBorder(border_radius=10))
         date_field = ft.TextField(value=today_str(), label="日期 YYYY-MM-DD",
                                   border=ft.OutlineInputBorder(border_radius=10))
-        type_switch = ft.Switch(label="这笔是收入", value=False)
-        dialog = ft.AlertDialog(title=ft.Text("记一笔", size=18, weight=ft.FontWeight.BOLD))
+        type_switch = ft.Switch(label="收入", value=False)
 
         def save(_e=None) -> None:
             try:
@@ -1064,17 +1995,23 @@ class Dialogs:
             self.app.toast(f"记好了：{'收入' if type_switch.value else '支出'} {money(amount)}")
             self.app.refresh()
 
-        dialog.content = ft.Column(
-            [amount_field, category_dropdown, note_field, date_field, type_switch],
-            spacing=8,
-            tight=True,
-            width=290,
+        body = ft.Column(
+            [
+                ft.Container(height=6),
+                amount_field,
+                category_dropdown,
+                note_field,
+                ft.Row(
+                    [ft.Container(content=date_field, expand=True), type_switch],
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ],
+            spacing=12,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
         )
-        dialog.actions = [
-            ft.TextButton("取消", on_click=lambda _e: self.app.page.pop_dialog()),
-            ft.FilledButton("保存", on_click=save),
-        ]
-        self.app.page.show_dialog(dialog)
+        self.show_sheet("记一笔", body, self._footer("保存", save))
 
     # -------------------------------------------------------- 启动
 
@@ -1089,9 +2026,7 @@ class Dialogs:
         )
         note_field = ft.TextField(value=row.get("note", ""), label="备注")
         date_field = ft.TextField(value=row.get("date", today_str()), label="日期 YYYY-MM-DD")
-        type_switch = ft.Switch(label="这笔是收入", value=row.get("type") == "income")
-
-        dialog = ft.AlertDialog(title=ft.Text("改一笔", size=18, weight=ft.FontWeight.BOLD))
+        type_switch = ft.Switch(label="收入", value=row.get("type") == "income")
 
         def save(_e=None) -> None:
             try:
@@ -1120,18 +2055,23 @@ class Dialogs:
             self.app.page.pop_dialog()
             self.app.refresh()
 
-        dialog.content = ft.Column(
-            [amount_field, category_dropdown, note_field, date_field, type_switch],
-            spacing=8,
-            tight=True,
-            width=290,
+        body = ft.Column(
+            [
+                ft.Container(height=6),
+                amount_field,
+                category_dropdown,
+                note_field,
+                ft.Row(
+                    [ft.Container(content=date_field, expand=True), type_switch],
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ],
+            spacing=12,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
         )
-        dialog.actions = [
-            ft.TextButton("删除", on_click=remove, style=ft.ButtonStyle(color=ft.Colors.RED_400)),
-            ft.TextButton("取消", on_click=lambda _e: self.app.page.pop_dialog()),
-            ft.FilledButton("保存", on_click=save),
-        ]
-        self.app.page.show_dialog(dialog)
+        self.show_sheet("改一笔", body, self._footer("保存", save, on_delete=remove))
 
     # -------------------------------------------------------- 设置
 
@@ -1281,124 +2221,460 @@ class Dialogs:
         ]
         self.app.page.show_dialog(dialog)
 
-    def open_settings(self) -> None:
-        key_field = ft.TextField(
-            value=self.app.settings.get("api_key") or "",
-            label="API Key",
-            password=True,
-            can_reveal_password=True,
-            hint_text="sk-…",
-            border=ft.OutlineInputBorder(border_radius=10),
+    def open_memory(self) -> None:
+        """查看 / 编辑记忆档案：能看它记了什么，也能一条条删掉。"""
+        page = self.app.page
+        status = ft.Text("", size=11, color=ft.Colors.GREY_600)
+        listing = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO, height=300)
+
+        def rebuild() -> None:
+            rows = load_memory()
+            facts = [row for row in rows if row.get("kind", "fact") == "fact"]
+            digests = [row for row in rows if row.get("kind") == "digest"]
+            controls: list[ft.Control] = []
+            if facts:
+                controls.append(ft.Text("档案", size=11, color=ft.Colors.GREY_500))
+                controls.extend(self._memory_row(row, rebuild) for row in facts)
+            if digests:
+                controls.append(ft.Text("摘要（自动生成，越长越省 token）", size=11, color=ft.Colors.GREY_500))
+                controls.extend(self._memory_row(row, rebuild, digest=True) for row in digests)
+            if not controls:
+                controls = [ft.Text("它还没记住任何事", size=12, color=ft.Colors.GREY_500)]
+            listing.controls = controls
+            if rows:
+                status.value = (
+                    f"档案 {len(facts)} 条（带最近 {self.app.settings.get('profile_limit') or 20} 条）"
+                    f" · 摘要 {len(digests)} 段"
+                )
+            else:
+                status.value = ""
+            page.update()
+
+        def clear_all(_e=None) -> None:
+            count = clear_memory()
+            rebuild()
+            self.app.toast(f"已清空 {count} 条记忆")
+
+        rebuild()
+        dialog = ft.AlertDialog(
+            title=ft.Text("记忆档案", size=16, weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                [
+                    ft.Text("它认为该长期记住的事。删掉就不会再带进对话。", size=11, color=ft.Colors.GREY_600),
+                    listing,
+                    status,
+                ],
+                spacing=8,
+                tight=True,
+                width=320,
+            ),
+            actions=[
+                ft.TextButton("清空全部", on_click=clear_all),
+                ft.TextButton("关闭", on_click=lambda _e: page.pop_dialog()),
+            ],
         )
-        status = ft.Text("", size=12, color=ft.Colors.GREY_600)
-        dialog = ft.AlertDialog(title=ft.Text("设置", size=18, weight=ft.FontWeight.BOLD))
+        page.show_dialog(dialog)
 
-        def collect() -> dict:
-            return {
-                "provider": DEFAULT_PROVIDER,
-                "base_url": DEFAULT_BASE_URL,
-                "model": DEFAULT_MODEL,
-                "api_key": (key_field.value or "").strip(),
-            }
+    def _memory_row(self, row: dict, refresh, digest: bool = False) -> ft.Control:
+        def drop(_e=None) -> None:
+            forget_memory(row.get("id") or "")
+            refresh()
 
-        def do_test(_e=None) -> None:
-            status.value = "正在测试…"
-            self.app.page.update()
-
-            def work() -> None:
-                try:
-                    reply = test_key(collect())
-                    status.value = f"连接正常（{reply[:20]}）"
-                except AIError as exc:
-                    status.value = str(exc)
-                except Exception as exc:  # noqa: BLE001
-                    status.value = f"{type(exc).__name__}: {exc}"
-                try:
-                    self.app.page.update()
-                except Exception:
-                    pass
-
-            try:
-                self.app.page.run_thread(work)
-            except Exception:
-                work()
-
-        def save_cfg(_e=None) -> None:
-            self.app.settings.update(collect())
-            save_settings(self.app.settings)
-            self.app.page.pop_dialog()
-            self.app.refresh()
-
-        def export(_e=None) -> None:
-            payload = records_payload(self.app.records)
-            name = f"爽记备份-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
-            path = os.path.join(DATA_DIR, name)
-            save_json(path, payload)
-            text = json.dumps(payload, ensure_ascii=False, indent=1)
-            copied = self.app.copy_text(text)
-            status.value = (
-                f"已导出 {len(self.app.records)} 笔（{len(text)} 字符）"
-                + ("，内容也复制到了剪贴板，可直接粘进微信/笔记" if copied else f"，文件在 {path}")
-            )
-            try:
-                self.app.page.update()
-            except Exception:
-                pass
-
-        def wipe(_e=None) -> None:
-            self.app.clear_all()
-            status.value = "账本和聊天记录都已清空"
-            try:
-                self.app.page.update()
-            except Exception:
-                pass
-
-        dialog.content = ft.Column(
+        return ft.Row(
             [
-                key_field,
-                status,
-                ft.Row(
-                    [
-                        ft.TextButton("测试连接", on_click=do_test),
-                        ft.TextButton("导出备份", on_click=export),
-                    ],
-                    spacing=0,
-                ),
-                ft.Row(
-                    [
-                        ft.TextButton("导入备份", on_click=lambda _e: (self.app.page.pop_dialog(), self.open_import())),
-                        ft.TextButton(
-                            "清空账本",
-                            on_click=wipe,
-                            style=ft.ButtonStyle(color=ft.Colors.RED_400),
-                        ),
-                    ],
-                    spacing=0,
-                ),
                 ft.Text(
-                    backup_hint(self.app.backup_time),
-                    size=10,
-                    color=ft.Colors.GREY_500,
+                    row.get("text") or "",
+                    size=12,
+                    expand=True,
+                    color=ft.Colors.GREY_600 if digest else None,
                 ),
-                ft.Text(
-                    f"数据目录：{DATA_DIR}",
-                    size=10,
-                    color=ft.Colors.GREY_500,
-                    selectable=True,
-                    max_lines=3,
-                ),
+                ft.IconButton(ft.Icons.DELETE_OUTLINE, icon_size=16, on_click=drop, tooltip="删掉这条"),
             ],
             spacing=4,
-            tight=True,
-            width=300,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
-        dialog.actions = [
-            ft.TextButton("取消", on_click=lambda _e: self.app.page.pop_dialog()),
-            ft.FilledButton("保存", on_click=save_cfg),
-        ]
-        self.app.page.show_dialog(dialog)
+
+    def open_settings(self) -> None:
+        """齿轮 = 直接打开「AI 设置」页（旧设置弹窗已并入这个页面）。"""
+        self.app.open_ai_settings()
     # -------------------------------------------------------- 导入备份
 
+
+# ---------------------------------------------------------------- 设置页规格
+# 改界面就改这两份清单：SETTING_FIELDS 决定"有哪些字段、什么控件、怎么解析"，
+# CARD_SPECS 决定"分几组、每组标题和说明"。保存逻辑只按清单遍历，不认识具体字段名。
+
+SETTING_FIELDS: list[dict] = [
+    # A 角色卡
+    {"key": "persona", "card": "A", "kind": "text", "hint": "留空就用内置的默认角色卡", "multiline": True},
+    {"key": "user_name", "card": "A", "kind": "text", "label": "怎么称呼你", "hint": "比如：老王（它平时怎么叫你）", "half": True},
+    {"key": "ai_name", "card": "A", "kind": "text", "label": "它叫什么", "hint": "比如：小账（它自称什么）", "half": True},
+    {"key": "greeting", "card": "A", "kind": "text", "label": "开场白", "hint": "打开 App 时它说的第一句话，可留空"},
+    # B 对话与记忆
+    {"key": "memory_enabled", "card": "B", "kind": "switch", "label": "记住聊过的事"},
+    {"key": "history_turns", "card": "B", "kind": "slider", "label": "带最近几轮对话", "min": 2, "max": 10, "divisions": 8},
+    {"key": "summary_every", "card": "B", "kind": "slider", "label": "每几条对话自动总结一次", "min": 6, "max": 30, "divisions": 24},
+    {"key": "summary_len", "card": "B", "kind": "text", "label": "摘要长度", "hint": "字数，比如 200", "cast": "int", "default": 200, "half": True},
+    {"key": "profile_limit", "card": "B", "kind": "text", "label": "档案最多记几条", "hint": "条数，比如 20", "cast": "int", "default": 20, "half": True},
+    # C 主动消息
+    {"key": "proactive_enabled", "card": "C", "kind": "switch", "label": "它会主动找我说话"},
+    {"key": "proactive_time", "card": "C", "kind": "text", "label": "每天几点（可写多个，用逗号隔开）", "hint": "21:30，多个用逗号隔开", "default": "21:30"},
+    {"key": "proactive_skip_if_logged", "card": "C", "kind": "switch", "label": "当天已记账就不提醒"},
+    {"key": "proactive_source", "card": "C", "kind": "choice", "label": "说什么", "default": "template",
+     "options": [("template", "本地模板（不花钱）"), ("model", "让模型现写（约 ¥0.001）")]},
+    # D 模型与花费
+    {"key": "base_url", "card": "D", "kind": "text", "label": "接口地址（OpenAI 兼容都能填）", "hint": "https://api.deepseek.com", "default": DEFAULT_BASE_URL},
+    {"key": "api_key", "card": "D", "kind": "password", "hint": "sk-…"},
+    {"key": "chat_model", "card": "D", "kind": "text", "label": "聊天模型", "hint": "deepseek-flash（填模型名，任何兼容接口都行）", "default": DEFAULT_MODEL},
+    {"key": "model", "card": "D", "kind": "text", "label": "记账模型", "hint": "deepseek-flash", "default": DEFAULT_MODEL},
+    {"key": "temperature_chat", "card": "D", "kind": "slider", "label": "聊天的随机性（温度）", "min": 0, "max": 1.5, "divisions": 15, "decimals": 1},
+    {"key": "max_tokens", "card": "D", "kind": "text", "label": "单次回复上限（token）", "hint": "512", "cast": "int", "default": 512},
+    {"key": "thinking", "card": "D", "kind": "switch", "label": "思考模式（更准，但更贵更慢）"},
+    {"key": "alert_single", "card": "D", "kind": "text", "label": "单次超过 ¥", "hint": "0.05", "cast": "float", "default": 0.05, "half": True},
+    {"key": "alert_month", "card": "D", "kind": "text", "label": "每月累计超过 ¥", "hint": "10", "cast": "float", "default": 10.0, "half": True},
+]
+
+CARD_SPECS: list[tuple[str, str, str]] = [
+    ("A", "A. 角色卡", "它会照这段话来演。写得越像人，越有活人感；大约 200 token 最划算。"),
+    ("B", "B. 对话与记忆", "记忆分三层：档案（每轮都带，约 120 token）、最近几轮对话、偶尔生成的摘要。账本永远不预先塞给它，只在你要查的时候去翻。"),
+    ("C", "C. 主动消息", "3.0 只在设定时间说一句，一天最多 1–2 次；默认用本地模板，不花 token。"),
+    ("D", "D. 模型与花费", "Key 只存在这台设备上。记账用小模型就够，聊天想更像人可以用 pro。"),
+    ("E", "E. 导出", "角色卡和账本分开导出，方便分享或换设备。"),
+    ("F", "F. 账本与数据", "备份、清空、数据位置都在这里。"),
+]
+CARD_INDEX = {code: (title, hint) for code, title, hint in CARD_SPECS}
+
+
+class AiSettingsView:
+    """「AI 设置」页：2.2 先做界面和保存，3.0 才真正生效。"""
+
+    def __init__(self, app: "App"):
+        self.app = app
+        self.page = app.page
+
+    # ------------------------------------------------------------ 小工具
+    @staticmethod
+    def _hint(text: str) -> ft.Control:
+        return ft.Text(text, size=10, color=ft.Colors.GREY_500)
+
+    def _card(self, title: str, hint: str, controls: list[ft.Control]) -> ft.Control:
+        return ft.Container(
+            bgcolor=ft.Colors.GREY_50,
+            border_radius=14,
+            padding=ft.Padding(14, 12, 14, 14),
+            content=ft.Column(
+                [
+                    ft.Text(title, size=13, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_800),
+                    self._hint(hint),
+                ]
+                + controls,
+                spacing=10,
+            ),
+        )
+
+    def _title(self, text: str) -> ft.Control:
+        return ft.Text(text, size=11, color=ft.Colors.GREY_600)
+
+    def _field(self, value: str, hint: str, *, multiline: bool = False, password: bool = False) -> ft.TextField:
+        return ft.TextField(
+            value=value or "",
+            hint_text=hint,
+            multiline=multiline,
+            min_lines=6 if multiline else 1,
+            max_lines=12 if multiline else 1,
+            text_size=12 if multiline else 14,
+            password=password,
+            can_reveal_password=password,
+            border=ft.OutlineInputBorder(border_radius=10),
+        )
+
+    def _dropdown(self, value: str, options: list[tuple[str, str]]) -> ft.Dropdown:
+        return ft.Dropdown(
+            value=value,
+            options=[ft.DropdownOption(key=key, text=text) for key, text in options],
+            text_size=13,
+            border=ft.OutlineInputBorder(border_radius=10),
+        )
+
+    # ------------------------------------------------------------ 控件与取值
+    def _format_value(self, spec: dict, value) -> str:
+        if spec.get("decimals"):
+            try:
+                return f"{float(value):.1f}"
+            except (TypeError, ValueError):
+                return "0.0"
+        return str(value)
+
+    def _build_controls(self) -> dict:
+        """按 SETTING_FIELDS 生成全部控件。加字段、换控件类型都只改清单。"""
+        settings = self.app.settings
+        controls: dict = {}
+        self._value_labels: dict = {}
+        for spec in SETTING_FIELDS:
+            key = spec["key"]
+            kind = spec["kind"]
+            if kind == "slider":
+                label = ft.Text(self._format_value(spec, settings.get(key)), size=12, color=ft.Colors.GREY_700)
+                controls[key + "_label"] = label
+                self._value_labels[key] = label
+                controls[key] = ft.Slider(
+                    value=float(settings.get(key) if settings.get(key) is not None else spec.get("min", 0)),
+                    min=spec["min"],
+                    max=spec["max"],
+                    divisions=spec["divisions"],
+                    label="{value}",
+                    on_change=lambda e, lbl=label, sp=spec: self._set_text(lbl, self._format_value(sp, e.control.value)),
+                )
+            elif kind == "switch":
+                controls[key] = ft.Switch(value=bool(settings.get(key)), label=spec.get("label") or "")
+            elif kind == "choice":
+                controls[key] = self._dropdown(settings.get(key) or spec.get("default"), spec["options"])
+            else:
+                value = settings.get(key)
+                controls[key] = self._field(
+                    "" if value is None else str(value),
+                    spec.get("hint") or "",
+                    multiline=bool(spec.get("multiline")),
+                    password=kind == "password",
+                )
+        return controls
+
+    @staticmethod
+    def _read_setting(spec: dict, control) -> object:
+        """把控件读回配置值。类型转换只在这里，页面布局怎么改都不影响。"""
+        kind = spec["kind"]
+        if kind == "switch":
+            return bool(control.value)
+        if kind == "choice":
+            return control.value or spec.get("default")
+        if kind == "slider":
+            value = float(control.value)
+            return round(value, 2) if spec.get("decimals") else int(round(value))
+        text = (control.value or "").strip()
+        cast = spec.get("cast", "str")
+        if cast == "int":
+            try:
+                return int(float(text))
+            except (TypeError, ValueError):
+                return int(spec.get("default") or 0)
+        if cast == "float":
+            try:
+                return float(text)
+            except (TypeError, ValueError):
+                return float(spec.get("default") or 0)
+        return text or str(spec.get("default") or "")
+
+    # ------------------------------------------------------------ 打开页面
+    def open(self) -> None:
+        c = self._build_controls()
+
+        # 提示与状态
+        test_status = ft.Text("", size=11, color=ft.Colors.GREY_600)
+        preset_row = ft.Row([], spacing=6, wrap=True)
+
+        def pick_tokens(n: int) -> None:
+            c["max_tokens"].value = str(n)
+            self.page.update()
+
+        for preset in (512, 1024, 2048, 4096):
+            preset_row.controls.append(
+                ft.OutlinedButton(
+                    str(preset),
+                    height=30,
+                    style=ft.ButtonStyle(padding=ft.Padding(10, 0, 10, 0)),
+                    on_click=lambda _e, n=preset: pick_tokens(n),
+                )
+            )
+
+        def edit_memory(_e=None) -> None:
+            self.app.dialogs.open_memory()
+
+        def export_card(_e=None) -> None:
+            payload = {
+                "app": APP_NAME,
+                "kind": "ai_settings",
+                "exported_at": datetime.now().isoformat(timespec="seconds"),
+                "settings": {k: v for k, v in self.app.settings.items() if k != "api_key"},
+            }
+            name = f"爽记角色卡-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+            save_json(os.path.join(DATA_DIR, name), payload)
+            self._toast(f"已导出角色卡：{name}")
+
+        def export_ledger(_e=None) -> None:
+            name = f"爽记账本-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+            save_json(os.path.join(DATA_DIR, name), records_payload(self.app.records))
+            self._toast(f"已导出账本：{name}")
+
+        def export_all(_e=None) -> None:
+            payload = {
+                "app": APP_NAME,
+                "kind": "all",
+                "exported_at": datetime.now().isoformat(timespec="seconds"),
+                "settings": {k: v for k, v in self.app.settings.items() if k != "api_key"},
+                "records": records_payload(self.app.records)["records"],
+            }
+            name = f"爽记全部-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
+            save_json(os.path.join(DATA_DIR, name), payload)
+            self._toast(f"已导出全部：{name}")
+
+        def import_card(_e=None) -> None:
+            self._toast("导入角色卡要等 3.0 一起做，先手动粘贴进角色卡框里也行")
+
+        # -------------------------------------------------- 拼页面
+        cards: list[ft.Control] = [
+            ft.Container(height=2),
+            self._card(
+                *CARD_INDEX["A"],
+                [
+                    c["persona"],
+                    ft.Row([ft.Column([self._title("怎么称呼你"), c["user_name"]], spacing=4, expand=True),
+                            ft.Column([self._title("它叫什么"), c["ai_name"]], spacing=4, expand=True)], spacing=10),
+                    ft.Column([self._title("开场白"), c["greeting"]], spacing=4),
+                ],
+            ),
+            self._card(
+                *CARD_INDEX["B"],
+                [
+                    c["memory_enabled"],
+                    ft.Column([ft.Row([self._title("带最近几轮对话"), c["history_turns_label"]], alignment=ft.MainAxisAlignment.SPACE_BETWEEN), c["history_turns"]], spacing=0),
+                    ft.Column([ft.Row([self._title("每几条对话自动总结一次"), c["summary_every_label"]], alignment=ft.MainAxisAlignment.SPACE_BETWEEN), c["summary_every"]], spacing=0),
+                    ft.Row([ft.Column([self._title("摘要长度"), c["summary_len"]], spacing=4, expand=True),
+                            ft.Column([self._title("档案最多记几条"), c["profile_limit"]], spacing=4, expand=True)], spacing=10),
+                    ft.Row([ft.TextButton("查看 / 编辑记忆档案", on_click=edit_memory, style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0)))], spacing=0),
+                ],
+            ),
+            self._card(
+                *CARD_INDEX["C"],
+                [
+                    c["proactive_enabled"],
+                    ft.Column([self._title("每天几点（可写多个，用逗号隔开）"), c["proactive_time"]], spacing=4),
+                    c["proactive_skip_if_logged"],
+                    ft.Column([self._title("说什么"), c["proactive_source"]], spacing=4),
+                ],
+            ),
+            self._card(
+                *CARD_INDEX["D"],
+                [
+                    ft.Column([self._title("接口地址（OpenAI 兼容都能填）"), c["base_url"]], spacing=4),
+                    c["api_key"],
+                    ft.Row([ft.TextButton("测试连接", on_click=lambda _e: self._test(c["api_key"], test_status, c["chat_model"], c["max_tokens"], c["base_url"]), style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))), test_status], spacing=10),
+                    ft.Column([self._title("聊天模型"), c["chat_model"]], spacing=4),
+                    ft.Column([self._title("记账模型"), c["model"]], spacing=4),
+                    ft.Column([ft.Row([self._title("聊天的随机性（温度）"), c["temperature_chat_label"]], alignment=ft.MainAxisAlignment.SPACE_BETWEEN), c["temperature_chat"]], spacing=0),
+                    ft.Row([ft.Column([self._title("单次回复上限（token）"), c["max_tokens"]], spacing=4, expand=True)], spacing=10),
+                    preset_row,
+                    c["thinking"],
+                    ft.Text("花费提醒（超过才提醒，平时不打扰）", size=11, color=ft.Colors.GREY_600),
+                    ft.Row([ft.Column([self._title("单次超过 ¥"), c["alert_single"]], spacing=4, expand=True),
+                            ft.Column([self._title("每月累计超过 ¥"), c["alert_month"]], spacing=4, expand=True)], spacing=10),
+                    self._hint(usage_hint(load_usage())),
+                ],
+            ),
+            self._card(
+                *CARD_INDEX["E"],
+                [
+                    ft.Row([ft.TextButton("导出角色卡", on_click=export_card, style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))),
+                            ft.TextButton("导出账本", on_click=export_ledger, style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0)))], spacing=14),
+                    ft.Row([ft.TextButton("导出全部", on_click=export_all, style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))),
+                            ft.TextButton("导入角色卡", on_click=import_card, style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0)))], spacing=14),
+                ],
+            ),
+            self._card(
+                *CARD_INDEX["F"],
+                [
+                    ft.Row([ft.TextButton("导入备份", on_click=lambda _e: self.app.dialogs.open_import(), style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))),
+                            ft.TextButton("清空账本", on_click=lambda _e: self._wipe(), style=ft.ButtonStyle(color=ft.Colors.RED_400, padding=ft.Padding(0, 0, 0, 0)))], spacing=14),
+                    self._hint(backup_hint(self.app.backup_time)),
+                    ft.Text(f"数据目录：{DATA_DIR}", size=10, color=ft.Colors.GREY_500, selectable=True, max_lines=3),
+                ],
+            ),
+            ft.FilledButton("保存设置", height=46, on_click=lambda _e: self._save(c)),
+            self._hint("角色卡、记忆、主动消息、花费提醒要等 3.0 才生效；现在保存只是先存起来。"),
+            ft.Container(height=16),
+        ]
+
+        view = ft.View(
+            route="/settings",
+            appbar=ft.AppBar(
+                title=ft.Text("设置", size=16, weight=ft.FontWeight.BOLD),
+                bgcolor=ft.Colors.GREY_50,
+                center_title=False,
+                leading=ft.IconButton(ft.Icons.ARROW_BACK, on_click=lambda _e: self.close()),
+            ),
+            bgcolor=ft.Colors.WHITE,
+            padding=0,
+            spacing=0,
+            controls=[
+                ft.ListView(
+                    controls=cards,
+                    expand=True,
+                    spacing=12,
+                    padding=ft.Padding(14, 4, 14, 24),
+                )
+            ],
+        )
+        self.page.views.append(view)
+        self.page.update()
+
+    def close(self) -> None:
+        if len(self.page.views) > 1:
+            self.page.views.pop()
+        self.page.update()
+
+    # ------------------------------------------------------------ 行为
+    def _set_text(self, control: ft.Text, value) -> None:
+        control.value = str(value)
+        try:
+            self.page.update()
+        except Exception:
+            pass
+
+    def _toast(self, text: str) -> None:
+        self.page.show_dialog(ft.SnackBar(ft.Text(text), duration=3000))
+
+    def _wipe(self) -> None:
+        self.app.clear_all()
+        self._toast("账本和聊天记录都已清空")
+
+    def _test(self, key_field, status, chat_model, tokens_field, base_url_field=None) -> None:
+        status.value = "正在测试…"
+        self.page.update()
+        settings = {
+            "provider": DEFAULT_PROVIDER,
+            "base_url": ((base_url_field.value if base_url_field else "") or DEFAULT_BASE_URL).strip(),
+            "model": ((chat_model.value or "").strip() or DEFAULT_MODEL),
+            "api_key": (key_field.value or "").strip(),
+        }
+
+        def work() -> None:
+            try:
+                reply = test_key(settings)
+                status.value = f"连接正常（{reply[:16]}）"
+            except AIError as exc:
+                status.value = str(exc)
+            except Exception as exc:  # noqa: BLE001
+                status.value = f"{type(exc).__name__}: {exc}"
+            try:
+                self.page.update()
+            except Exception:
+                pass
+
+        try:
+            self.page.run_thread(work)
+        except Exception:
+            work()
+
+    def _save(self, controls: dict) -> None:
+        """按清单把控件读回配置，不认识具体字段名；加字段不用改这里。"""
+        for spec in SETTING_FIELDS:
+            key = spec["key"]
+            control = controls.get(key)
+            if control is None:
+                continue
+            self.app.settings[key] = self._read_setting(spec, control)
+        save_settings(self.app.settings)
+        self.close()
+        self._toast("已保存（记忆 / 主动消息 / 花费提醒 3.0 生效）")
 
 
 class App:
@@ -1448,10 +2724,22 @@ class App:
         )
 
         # 视图对象：各管一块界面，App 只把状态和回调交给它们
+        self.chat = ChatController(self)
+        self.proactive = Proactive(self)
         self.chat_view = ChatView(self)
         self.list_view = ListView(self)
         self.stats_view = StatsView(self)
         self.dialogs = Dialogs(self)
+        self.ai_view = AiSettingsView(self)
+
+    def open_ai_settings(self) -> None:
+        self.ai_view.open()
+
+    def on_view_pop(self, _e=None) -> None:
+        """安卓返回键：从「AI 设置」页退回来。"""
+        if len(self.page.views) > 1:
+            self.page.views.pop()
+            self.page.update()
 
     def build_add_button(self) -> ft.Control:
         return ft.Container(
@@ -1466,6 +2754,11 @@ class App:
             ink=True,
         )
 
+    def sheet_height(self) -> int:
+        """底部面板高度：跟随窗口，但不至于顶到状态栏。"""
+        window_height = self.page.height or 800
+        return int(max(340, min(560, window_height * 0.62)))
+
     def setup(self) -> None:
         self.page.title = APP_NAME
         self.page.bgcolor = ft.Colors.WHITE
@@ -1478,6 +2771,10 @@ class App:
             pass
         try:
             self.page.on_error = self.on_page_error
+        except Exception:
+            pass
+        try:
+            self.page.on_view_pop = self.on_view_pop
         except Exception:
             pass
         for service in (self.file_picker, self.clipboard):
@@ -1512,6 +2809,30 @@ class App:
                 expand=True,
             )
         )
+        self.refresh()
+        self.schedule_proactive()
+
+    def schedule_proactive(self) -> None:
+        """每分钟看一眼有没有到点；只在页面活着的时候跑。"""
+        try:
+            self.page.run_task(self._proactive_loop)
+        except Exception:
+            pass
+
+    async def _proactive_loop(self) -> None:
+        while True:
+            await asyncio.sleep(45)
+            try:
+                self.check_proactive()
+            except Exception:
+                pass
+
+    def check_proactive(self) -> None:
+        line = self.proactive.due(datetime.now())
+        if not line:
+            return
+        self.messages.append(Msg(role="ai", text=line, kind="chat"))
+        save_chat(self.messages)
         self.refresh()
 
     def build_header(self) -> ft.Control:
@@ -1647,10 +2968,23 @@ class App:
         settings = dict(self.settings)
 
         def work() -> None:
+            notes: list[str] = []
             try:
-                pending.items = ai_parse(text, settings)
-                pending.text = text
-                pending.pending = False
+                reply, items = ai_ask(
+                    text,
+                    settings,
+                    self.records,
+                    history=self.chat.history(),
+                    on_usage=lambda info: notes.append(info["alert"]) if info.get("alert") else None,
+                )
+                if items:
+                    pending.items = items
+                    pending.text = text
+                    pending.pending = False
+                else:
+                    self.replace_message(pending, Msg(role="ai", text=reply, kind="chat"))
+                for note in notes:
+                    self.messages.append(Msg(role="ai", text=note, kind="notice"))
             except AIError as exc:
                 self.replace_message(pending, Msg(role="error", text=str(exc), detail=exc.detail, retry=text))
             except Exception as exc:  # noqa: BLE001
@@ -1660,6 +2994,10 @@ class App:
                 )
             save_chat(self.messages)
             self.refresh()
+            try:
+                summarize_recent(self.messages, settings)
+            except Exception:  # noqa: BLE001 - 摘要失败不影响这轮对话
+                pass
 
         try:
             self.page.run_thread(work)
