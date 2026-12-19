@@ -12,6 +12,9 @@ v2.2（2026-12）：设置里加「AI 设置」页（角色卡、记忆、主动
 v2.2.1（2026-12-11）：3.0 功能预览版，用户手机验证通过：聊天（可只说话不记账）、
 查账工具（问花了多少会自己查账本）、记忆（remember 工具 + memory.json，设置页可
 查看和删除记忆）。主动消息与花费提醒仍是界面占位。
+v2.3.0（2026-12-11）：修「清空没有确认」（现在要手动输入「清空」，清空前自动另存
+快照）；修「导出后不知道文件在哪」（手机上弹系统保存窗口，桌面直接存应用目录并
+显示完整路径 + 复制）；新增快照（每天留一份、清空前留一份，设置页可查看和恢复）。
 
 运行：python main.py
 打包：把整个文件夹传到 GitHub，Actions 会自动出 APK。
@@ -21,14 +24,17 @@ v2.2.1（2026-12-11）：3.0 功能预览版，用户手机验证通过：聊天
     第 0 段  配置      常量、分类表、SYSTEM_PROMPT
     第 1 段  存储      data_dir / load_json / save_json / load_records /
                        save_records / load_chat / save_chat / write_backup /
-                       apply_import …（模块级函数，只跟文件打交道）
+                       save_snapshot / snapshot_daily / snapshot_rows /
+                       read_snapshot / apply_import …（模块级函数，只跟文件打交道）
+                    快照放 DATA_DIR\快照，只增不覆盖；backup.json 只是当前状态。
     第 2 段  AI        AIError / _post_json / ai_parse / test_key
     第 3 段  数据模型  Msg（一条会话消息）
     第 4 段  界面
                ChatView   记账页：气泡、草稿卡、错误气泡
                ListView   明细页：按月分天、月份切换
                StatsView  统计页：概览、分类占比、趋势
-               Dialogs    四个弹窗：记一笔 / 改一笔 / 导入 / 设置
+               Dialogs    弹窗：记一笔 / 改一笔 / 导入 / 清空确认 / 快照列表 /
+                          结果（show_path：导出路径、复制）
                AiSettingsView  设置页（2.2，独立 View：AI + 账本数据）
                App        外壳：持有状态、启动、刷新、事件分发
     第 5 段  入口      main() → App(page).setup()；run()
@@ -190,6 +196,9 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 CHAT_FILE = os.path.join(DATA_DIR, "chat.json")
 BACKUP_FILE = os.path.join(DATA_DIR, "backup.json")
 MEMORY_FILE = os.path.join(DATA_DIR, "memory.json")
+SNAPSHOT_DIR = os.path.join(DATA_DIR, "快照")
+SNAPSHOT_KEEP = 30        # 清空前 / 手动快照留多少份
+SNAPSHOT_DAY_KEEP = 14    # 每天一份的自动快照留多少天
 DATA_SCHEMA = 2
 
 
@@ -251,6 +260,38 @@ def records_payload(records: list[dict]) -> dict:
         "count": len(records),
         "records": records,
     }
+
+
+def export_payload(kind: str, records: list[dict], settings: dict) -> tuple[str, str]:
+    """按类型拼导出内容，返回 (默认文件名, JSON 文本)。
+
+    kind：card＝角色卡（不含 API Key）/ ledger＝账本 / all＝全部。
+    界面只负责把这段文本交给系统保存窗口，不再各写一份 payload。
+    """
+    now = datetime.now()
+    stamp = now.strftime("%Y%m%d-%H%M")
+    safe_settings = {k: v for k, v in settings.items() if k != "api_key"}
+    if kind == "card":
+        payload = {
+            "app": APP_NAME,
+            "kind": "ai_settings",
+            "exported_at": now.isoformat(timespec="seconds"),
+            "settings": safe_settings,
+        }
+        name = f"爽记角色卡-{stamp}.json"
+    elif kind == "ledger":
+        payload = records_payload(records)
+        name = f"爽记账本-{stamp}.json"
+    else:
+        payload = {
+            "app": APP_NAME,
+            "kind": "all",
+            "exported_at": now.isoformat(timespec="seconds"),
+            "settings": safe_settings,
+            "records": records_payload(records)["records"],
+        }
+        name = f"爽记全部-{stamp}.json"
+    return name, json.dumps(payload, ensure_ascii=False, indent=2)
 
 
 def normalize_imported(raw) -> tuple[list[dict], str]:
@@ -1017,10 +1058,15 @@ def load_backup_time() -> str:
 
 
 def write_backup(records: list[dict], messages: list) -> str:
-    """写一份自动备份，返回备份时间。"""
+    """写一份自动备份，返回备份时间。
+
+    注意：backup.json 每次保存都会被覆盖，它只代表「现在的状态」，不能当历史备份用。
+    真正的历史靠下面的快照（只增不覆盖）。
+    """
     payload = records_payload(records)
     payload["chat"] = [m.to_dict() for m in messages[-2:]]
     save_json(BACKUP_FILE, payload)
+    snapshot_daily(records, messages)
     return payload["exported_at"]
 
 
@@ -1028,6 +1074,98 @@ def backup_hint(exported_at: str) -> str:
     if not exported_at:
         return "还没有自动备份"
     return f"上次自动备份：{exported_at.replace('T', ' ')[:16]}"
+
+
+# ---------------------------------------------------------------- 快照
+# backup.json 会被覆盖，快照不会：每个文件带时间戳，只增不覆盖。
+# 用处：误清空 / 误删之后能回到之前某一天；设置页 F 组可以查看和恢复。
+
+
+def save_snapshot(records: list[dict], messages: list, reason: str = "手动") -> str:
+    """把当前账本另存成一个带时间戳的文件，返回完整路径；失败返回空串。"""
+    try:
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    except OSError:
+        return ""
+    payload = records_payload(records)
+    payload["snapshot"] = {"reason": reason, "chat_count": len(messages or [])}
+    payload["chat"] = [m.to_dict() for m in (messages or [])[-2:]]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(SNAPSHOT_DIR, f"爽记-{reason}-{stamp}.json")
+    index = 2
+    while os.path.exists(path):
+        path = os.path.join(SNAPSHOT_DIR, f"爽记-{reason}-{stamp}-{index}.json")
+        index += 1
+    try:
+        save_json(path, payload)
+    except OSError:
+        return ""
+    _prune_snapshots()
+    return path
+
+
+def snapshot_daily(records: list[dict], messages: list) -> str:
+    """每天第一次保存时留一份「当天快照」，同一天不重复写。"""
+    if not records:
+        return ""
+    path = os.path.join(SNAPSHOT_DIR, f"爽记-自动-{date.today():%Y%m%d}.json")
+    if os.path.exists(path):
+        return ""
+    try:
+        os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+        payload = records_payload(records)
+        payload["snapshot"] = {"reason": "自动", "chat_count": len(messages or [])}
+        save_json(path, payload)
+    except OSError:
+        return ""
+    _prune_snapshots()
+    return path
+
+
+def snapshot_rows() -> list[dict]:
+    """列出快照，新的在前：[{path, name, when, count, reason, mtime}]"""
+    rows = []
+    try:
+        names = sorted(os.listdir(SNAPSHOT_DIR), reverse=True)
+    except OSError:
+        return rows
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(SNAPSHOT_DIR, name)
+        raw = load_json(path, None)
+        if not isinstance(raw, dict):
+            continue
+        rows.append(
+            {
+                "path": path,
+                "name": name,
+                "when": str(raw.get("exported_at") or "")[:16].replace("T", " "),
+                "count": len(raw.get("records") or []),
+                "reason": str((raw.get("snapshot") or {}).get("reason") or ""),
+                "mtime": os.path.getmtime(path),
+            }
+        )
+    return rows
+
+
+def read_snapshot(path: str) -> list[dict]:
+    """读一个快照文件里的账目；格式不对返回空列表。"""
+    items, err = normalize_imported(load_json(path, None))
+    return [] if err else items
+
+
+def _prune_snapshots() -> None:
+    """自动快照按天留 14 份；清空前/手动快照留最近 30 份。"""
+    daily, others = [], []
+    for row in snapshot_rows():
+        (daily if row["name"].startswith("爽记-自动-") else others).append(row)
+    for rows, keep in ((daily, SNAPSHOT_DAY_KEEP), (others, SNAPSHOT_KEEP)):
+        for row in rows[keep:]:
+            try:
+                os.remove(row["path"])
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 记忆
@@ -1955,6 +2093,189 @@ class Dialogs:
         ]
         return ft.Row(controls, vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
+    def show_path(self, title: str, message: str, path: str, content: str | None = None) -> None:
+        """结论 + 完整路径；可选「复制路径 / 复制内容」。导出、清空、恢复共用。"""
+        page = self.app.page
+        copy_buttons: list[ft.Control] = []
+
+        def copy_path(_e=None) -> None:
+            self.app.toast("路径已复制" if self.app.copy_text(path) else "复制失败，请长按路径手动复制")
+
+        if content:
+            def copy_content(_e=None) -> None:
+                self.app.toast("内容已复制" if self.app.copy_text(content) else "复制失败，请长按路径手动处理")
+
+            copy_buttons.append(ft.TextButton("复制内容", on_click=copy_content))
+        copy_buttons.append(ft.TextButton("复制路径", on_click=copy_path))
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(title, size=17, weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                [
+                    ft.Text(message, size=12, color=ft.Colors.GREY_700),
+                    ft.Container(
+                        content=ft.Text(path or "（没有路径）", size=11, selectable=True),
+                        bgcolor=ft.Colors.GREY_100,
+                        border_radius=8,
+                        padding=ft.Padding(10, 8, 10, 8),
+                        width=300,
+                    ),
+                    ft.Row(copy_buttons, spacing=4, width=300),
+                ],
+                spacing=6,
+                tight=True,
+                width=300,
+            ),
+            actions=[ft.FilledButton("知道了", on_click=lambda _e: page.pop_dialog())],
+        )
+        page.show_dialog(dialog)
+
+    def open_clear(self) -> None:
+        """清空账本：先要求输入「清空」，确认后自动另存快照再删。"""
+        page = self.app.page
+        count = len(self.app.records)
+        if count == 0 and not self.app.messages:
+            self.app.toast("账本已经是空的，不用清")
+            return
+
+        field = ft.TextField(
+            hint_text="在这里输入：清空",
+            dense=True,
+            text_size=14,
+            border=ft.OutlineInputBorder(border_radius=10),
+        )
+        button = ft.FilledButton(
+            "清空",
+            on_click=lambda _e: do_clear(),
+            disabled=True,
+            height=42,
+            style=ft.ButtonStyle(bgcolor=ft.Colors.RED_400, color=ft.Colors.WHITE),
+        )
+
+        def on_change(_e=None) -> None:
+            button.disabled = (field.value or "").strip() != "清空"
+            page.update()
+
+        field.on_change = on_change
+
+        def do_clear() -> None:
+            snapshot = self.app.clear_all()
+            page.pop_dialog()
+            if snapshot:
+                self.show_path(
+                    "已清空账本",
+                    f"清空前有 {count} 笔账，已经另存成快照；聊天记录也一起清空了。"
+                    "以后想找回来，去设置 → 查看快照。",
+                    snapshot,
+                )
+            else:
+                self.app.toast("已清空（快照没写成功，可能是存储空间不够）")
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("清空账本？", size=18, weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                [
+                    ft.Text(f"会删掉 {count} 笔账和聊天记录，删完账本是空的。", size=13),
+                    ft.Text(
+                        "清空前会自动另存一份快照（设置 → 查看快照 能恢复），但还是建议先「导出账本」存到手机外面。",
+                        size=11,
+                        color=ft.Colors.GREY_600,
+                    ),
+                    field,
+                ],
+                spacing=10,
+                tight=True,
+                width=300,
+            ),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _e: page.pop_dialog()),
+                button,
+            ],
+        )
+        page.show_dialog(dialog)
+
+    def open_snapshots(self) -> None:
+        """列出历史快照，可以恢复某一个（恢复前也会先存一份）。"""
+        page = self.app.page
+        rows = snapshot_rows()
+        if not rows:
+            self.app.toast("还没有快照：保存账目时每天会留一份，清空之前也会留一份")
+            return
+
+        listing = ft.ListView(height=330, spacing=4)
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("账本快照", size=18, weight=ft.FontWeight.BOLD),
+            content=ft.Column(
+                [
+                    ft.Text("「自动」是每天保存时留的；「清空前」是最危险那次操作前的样子。",
+                            size=11, color=ft.Colors.GREY_600),
+                    listing,
+                ],
+                spacing=6,
+                tight=True,
+                width=310,
+            ),
+            actions=[
+                ft.TextButton("复制快照目录", on_click=lambda _e: self.app.toast(
+                    "快照目录路径已复制" if self.app.copy_text(SNAPSHOT_DIR) else "复制失败")),
+                ft.FilledButton("关闭", on_click=lambda _e: page.pop_dialog()),
+            ],
+        )
+
+        def restore(row: dict) -> None:
+            items = read_snapshot(row["path"])
+            if not items:
+                self.app.toast("这个快照里读不出账目，换一个试试")
+                return
+            confirm = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("恢复到这个快照？", size=17, weight=ft.FontWeight.BOLD),
+                content=ft.Text(
+                    f"{row['when']}（{row['reason'] or '手动'}）的快照，共 {len(items)} 笔。\n"
+                    f"恢复会覆盖当前 {len(self.app.records)} 笔账（聊天记录不动），"
+                    "恢复前也会先存一份当前账本。",
+                    size=12,
+                ),
+                actions=[
+                    ft.TextButton("取消", on_click=lambda _e: page.pop_dialog()),
+                    ft.FilledButton("覆盖恢复", on_click=lambda _e: do_restore(row, items)),
+                ],
+            )
+
+            def do_restore(r: dict, snapshot_items: list[dict]) -> None:
+                save_snapshot(self.app.records, self.app.messages, reason="恢复前")
+                self.app.records = apply_import(self.app.records, snapshot_items, merge=False)
+                save_records(self.app.records)
+                self.app.backup_time = write_backup(self.app.records, self.app.messages)
+                page.pop_dialog()
+                page.pop_dialog()
+                self.app.refresh()
+                self.app.toast(f"已恢复 {len(self.app.records)} 笔（原快照 {len(snapshot_items)} 笔）")
+
+            page.show_dialog(confirm)
+
+        for row in rows[:40]:
+            listing.controls.append(
+                ft.Row(
+                    [
+                        ft.Column(
+                            [
+                                ft.Text(row["when"] or row["name"], size=12),
+                                ft.Text(f"{row['reason'] or '手动'} · {row['count']} 笔",
+                                        size=10, color=ft.Colors.GREY_600),
+                            ],
+                            spacing=0,
+                            expand=True,
+                        ),
+                        ft.TextButton("恢复", on_click=lambda _e, r=row: restore(r)),
+                    ]
+                )
+            )
+        page.show_dialog(dialog)
+
     def open_add(self) -> None:
         amount_field = ft.TextField(
             label="金额", keyboard_type=ft.KeyboardType.NUMBER,
@@ -2490,32 +2811,13 @@ class AiSettingsView:
             self.app.dialogs.open_memory()
 
         def export_card(_e=None) -> None:
-            payload = {
-                "app": APP_NAME,
-                "kind": "ai_settings",
-                "exported_at": datetime.now().isoformat(timespec="seconds"),
-                "settings": {k: v for k, v in self.app.settings.items() if k != "api_key"},
-            }
-            name = f"爽记角色卡-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
-            save_json(os.path.join(DATA_DIR, name), payload)
-            self._toast(f"已导出角色卡：{name}")
+            self.app.export_file("card")
 
         def export_ledger(_e=None) -> None:
-            name = f"爽记账本-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
-            save_json(os.path.join(DATA_DIR, name), records_payload(self.app.records))
-            self._toast(f"已导出账本：{name}")
+            self.app.export_file("ledger")
 
         def export_all(_e=None) -> None:
-            payload = {
-                "app": APP_NAME,
-                "kind": "all",
-                "exported_at": datetime.now().isoformat(timespec="seconds"),
-                "settings": {k: v for k, v in self.app.settings.items() if k != "api_key"},
-                "records": records_payload(self.app.records)["records"],
-            }
-            name = f"爽记全部-{datetime.now().strftime('%Y%m%d-%H%M')}.json"
-            save_json(os.path.join(DATA_DIR, name), payload)
-            self._toast(f"已导出全部：{name}")
+            self.app.export_file("all")
 
         def import_card(_e=None) -> None:
             self._toast("导入角色卡要等 3.0 一起做，先手动粘贴进角色卡框里也行")
@@ -2582,9 +2884,18 @@ class AiSettingsView:
             self._card(
                 *CARD_INDEX["F"],
                 [
-                    ft.Row([ft.TextButton("导入备份", on_click=lambda _e: self.app.dialogs.open_import(), style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))),
-                            ft.TextButton("清空账本", on_click=lambda _e: self._wipe(), style=ft.ButtonStyle(color=ft.Colors.RED_400, padding=ft.Padding(0, 0, 0, 0)))], spacing=14),
-                    self._hint(backup_hint(self.app.backup_time)),
+                    ft.Row(
+                        [
+                            ft.TextButton("导入备份", on_click=lambda _e: self.app.dialogs.open_import(),
+                                          style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))),
+                            ft.TextButton("查看快照", on_click=lambda _e: self.app.dialogs.open_snapshots(),
+                                          style=ft.ButtonStyle(padding=ft.Padding(0, 0, 0, 0))),
+                            ft.TextButton("清空账本", on_click=lambda _e: self.app.dialogs.open_clear(),
+                                          style=ft.ButtonStyle(color=ft.Colors.RED_400, padding=ft.Padding(0, 0, 0, 0))),
+                        ],
+                        spacing=14,
+                    ),
+                    self._hint(f"{backup_hint(self.app.backup_time)} · 快照 {len(snapshot_rows())} 份（每天自动留一份，清空前也留）"),
                     ft.Text(f"数据目录：{DATA_DIR}", size=10, color=ft.Colors.GREY_500, selectable=True, max_lines=3),
                 ],
             ),
@@ -2631,10 +2942,6 @@ class AiSettingsView:
 
     def _toast(self, text: str) -> None:
         self.page.show_dialog(ft.SnackBar(ft.Text(text), duration=3000))
-
-    def _wipe(self) -> None:
-        self.app.clear_all()
-        self._toast("账本和聊天记录都已清空")
 
     def _test(self, key_field, status, chat_model, tokens_field, base_url_field=None) -> None:
         status.value = "正在测试…"
@@ -2907,6 +3214,85 @@ class App:
         except Exception:
             pass
 
+    def export_file(self, kind: str) -> None:
+        """导出角色卡 / 账本 / 全部。
+
+        手机 / 网页：弹系统「另存为」，用户自己选位置（手机一般是「下载」）；
+        桌面：直接写进应用目录再把完整路径摆出来——桌面的另存为窗口在部分机器上
+        会卡住不返回（2026-12-11 实测），宁可少一步也不让按钮点了没反应。
+        任何一步失败都会退回「写进应用目录 + 显示路径」。
+        """
+        name, text = export_payload(kind, self.records, self.settings)
+
+        def fallback(reason: str) -> None:
+            path = os.path.join(DATA_DIR, name)
+            try:
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+            except OSError as exc:
+                self.dialogs.show_path("导出失败", f"写文件失败：{exc}", DATA_DIR)
+                return
+            self.dialogs.show_path(
+                "已导出（存在应用目录）",
+                f"{reason}，已改存到应用自己的文件夹。可以点「复制内容」直接发给别人，"
+                "或用设置里的「导入备份」读回来。",
+                path,
+                text,
+            )
+
+        if not self._can_pick_save_path():
+            fallback("桌面版不走系统保存窗口")
+            return
+
+        async def choose() -> None:
+            try:
+                path = await self.file_picker.save_file(
+                    dialog_title="保存导出文件",
+                    file_name=name,
+                    file_type=ft.FilePickerFileType.CUSTOM,
+                    allowed_extensions=["json"],
+                    src_bytes=text.encode("utf-8"),
+                )
+            except Exception as exc:  # noqa: BLE001 - 各平台抛的异常不一样
+                fallback(f"系统保存窗口打不开（{type(exc).__name__}）")
+                return
+            if not path:
+                self.toast("已取消，没有导出")
+                return
+            self._ensure_export_written(path, text, name)
+            self.dialogs.show_path(
+                "已导出",
+                "文件已存到你选的位置。要发给别人，可以点「复制内容」粘到微信或备忘录。",
+                path,
+                text,
+            )
+
+        try:
+            self.page.run_task(choose)
+        except Exception as exc:  # noqa: BLE001
+            fallback(f"这台设备不支持选保存位置（{type(exc).__name__}）")
+
+    def _can_pick_save_path(self) -> bool:
+        """手机和浏览器里能弹系统保存窗口；桌面版直接落盘，避免保存窗口卡住。"""
+        try:
+            if self.page.web or self.page.platform.is_mobile():
+                return True
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _ensure_export_written(self, path: str, text: str, name: str) -> None:
+        """有的平台（桌面 / 个别安卓机型）选完位置只给路径、不落盘，这里补写一次。"""
+        try:
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                return
+            if os.path.isdir(path):
+                path = os.path.join(path, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            pass
+
     # -------------------------------------------------------- 刷新
 
     def refresh(self) -> None:
@@ -3077,13 +3463,21 @@ class App:
             self.messages.pop(msg_index)
         self.refresh()
 
-    def clear_all(self) -> None:
+    def clear_all(self) -> str:
+        """清空账本和聊天；清空前先另存一份独立快照，返回快照路径（失败为空串）。
+
+        顺序很重要：先快照、后清空。backup.json 会被下面的 write_backup 覆盖成空账本，
+        所以恢复只能靠快照，不能靠 backup.json。
+        """
+        snapshot = save_snapshot(self.records, self.messages, reason="清空前")
         self.records.clear()
         save_records(self.records)
         self.messages.clear()
         save_chat([])
         self.backup_time = write_backup(self.records, self.messages)
         self.refresh()
+        return snapshot
+
     def on_page_error(self, *args) -> None:
         detail = ""
         try:
@@ -3096,7 +3490,7 @@ class App:
         except Exception:
             pass
 
-    # -------------------------------------------------------- 明细
+    # -------------------------------------------------------- 入口
 
 
 def main(page: ft.Page) -> None:
