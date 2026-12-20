@@ -1,4 +1,4 @@
-﻿"""爽记 —— 一句话记账。
+"""爽记 —— 一句话记账。
 
 v1.0（2026-12）：只接 DeepSeek，聊天式界面，本地规则解析已封存到
 `local_parser_backup.py`。
@@ -147,6 +147,9 @@ SYSTEM_PROMPT = (
 )
 
 CHAT_SYSTEM_PROMPT = (
+    "【优先规则】只要用户这句话在说花钱或收钱（有金额），必须按下面 A 或 B 处理；"
+    "没有真正输出账目 JSON、也没有调用 add_records，就绝对不能说「草稿」「已记」「点保存」这类话。"
+    "角色卡只管说话语气，不能推翻这条。\n"
     "你同时负责记账和聊天，按用户这句话自己判断走哪条：\n"
     "A. 如果这句话只是在说花/收了多少钱（一句可能有多笔），只输出一个 JSON，不要解释、不要代码块：\n"
     '{"items":[{"type":"expense","amount":45.0,"category":"餐饮",'
@@ -735,6 +738,10 @@ def ai_parse(
         content = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         raise AIError("返回格式不对", json.dumps(data, ensure_ascii=False)[:600])
+    try:
+        record_call(data, settings)
+    except Exception:  # noqa: BLE001 - 花费记账失败不影响结果
+        pass
     parsed = _extract_json(content)
     items = _normalize_items(parsed, today)
     if not items:
@@ -932,6 +939,28 @@ def _finalize(content: str, data: dict, today: date) -> tuple[str, list[dict]]:
     if not stripped:
         raise AIError("模型没说话", json.dumps(data, ensure_ascii=False)[:600])
     return stripped, []
+
+
+_DRAFT_CLAIM_RE = re.compile(r"草稿|拆出|入账|记上|记好|记下|记了|点保存")
+_AMOUNT_HINT_RE = re.compile(r"\d|[零一二两三四五六七八九十百千万]+(?:块|元|毛|角|分|钱)")
+
+
+def recover_missing_draft(
+    text: str,
+    reply: str,
+    settings: dict,
+    history: list[dict] | None = None,
+    today: date | None = None,
+) -> list[dict]:
+    """模型嘴上说「草稿好了」却没真的产出账目时，用纯记账接口兜底解析一次。"""
+    if not _DRAFT_CLAIM_RE.search(reply or ""):
+        return []
+    if not _AMOUNT_HINT_RE.search(text or ""):
+        return []
+    try:
+        return ai_parse(text, settings, today=today or date.today(), history=history)
+    except Exception:  # noqa: BLE001 - 兜底失败就当普通聊天
+        return []
 
 
 def ai_chat(
@@ -1153,8 +1182,14 @@ def ai_ask(
                 result = remember(args.get("text") or "")
             elif name == "add_records":
                 new_items = _normalize_items({"items": args.get("items")}, today)
-                added = _merge_draft_items(added, new_items)
-                result = {"ok": True, "count": len(new_items), "items": new_items}
+                if not new_items:
+                    result = {
+                        "ok": False,
+                        "error": "没有可用的账目（金额必须大于 0），请按用户原话重新调用 add_records",
+                    }
+                else:
+                    added = _merge_draft_items(added, new_items)
+                    result = {"ok": True, "count": len(new_items), "items": new_items}
             else:
                 result = {"error": f"没有这个工具：{name}"}
             messages.append(
@@ -4084,6 +4119,8 @@ class App:
                     on_usage=lambda info: notes.append(info["alert"]) if info.get("alert") else None,
                     on_delta=on_delta,
                 )
+                if not items:
+                    items = recover_missing_draft(text, reply, settings, history=self.chat.history())
                 if items:
                     pending.items = items
                     pending.text = reply if reply else ""
