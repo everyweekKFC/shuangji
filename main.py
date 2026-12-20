@@ -15,6 +15,11 @@ v2.2.1（2026-12-11）：3.0 功能预览版，用户手机验证通过：聊天
 v2.3.0（2026-12-11）：修「清空没有确认」（现在要手动输入「清空」，清空前自动另存
 快照）；修「导出后不知道文件在哪」（手机上弹系统保存窗口，桌面直接存应用目录并
 显示完整路径 + 复制）；新增快照（每天留一份、清空前留一份，设置页可查看和恢复）。
+v2.4.0（2026-12-19）：回复改成流式（边收边显示）；工具往返也走流式；
+中途切页/退出会把半截文本落盘，不再存空占位。
+v2.5.0（2026-12-20）：聊天支持混合意图（一句话里既记账又问别的）：
+新增 add_records 工具生成账目草稿（点保存才入账），可同时调用 query_records
+查账；旧聊天摘要按关键词检索后带入（不再只带最近一段）。
 
 运行：python main.py
 打包：把整个文件夹传到 GitHub，Actions 会自动出 APK。
@@ -23,11 +28,13 @@ v2.3.0（2026-12-11）：修「清空没有确认」（现在要手动输入「�
 
     第 0 段  配置      常量、分类表、SYSTEM_PROMPT
     第 1 段  存储      data_dir / load_json / save_json / load_records /
-                       save_records / load_chat / save_chat / write_backup /
-                       save_snapshot / snapshot_daily / snapshot_rows /
+                       save_records / load_chat / save_chat / save_partial_chat /
+                       write_backup / save_snapshot / snapshot_daily / snapshot_rows /
                        read_snapshot / apply_import …（模块级函数，只跟文件打交道）
                     快照放 DATA_DIR\快照，只增不覆盖；backup.json 只是当前状态。
-    第 2 段  AI        AIError / _post_json / ai_parse / test_key
+    第 2 段  AI        AIError / _post_json / _post_once（非流式）/
+                       _stream_once / _stream_json（流式 SSE + 重试，只吐字前重试）/
+                       ai_parse / test_key
     第 3 段  数据模型  Msg（一条会话消息）
     第 4 段  界面
                ChatView   记账页：气泡、草稿卡、错误气泡
@@ -132,13 +139,15 @@ SYSTEM_PROMPT = (
 
 CHAT_SYSTEM_PROMPT = (
     "你同时负责记账和聊天，按用户这句话自己判断走哪条：\n"
-    "A. 如果这句话在说花/收了多少钱（一句可能有多笔），只输出一个 JSON，不要解释、不要代码块：\n"
+    "A. 如果这句话只是在说花/收了多少钱（一句可能有多笔），只输出一个 JSON，不要解释、不要代码块：\n"
     '{"items":[{"type":"expense","amount":45.0,"category":"餐饮",'
     '"note":"和同事吃饭","date":"2026-12-01"}]}\n'
     "   type 只能 expense/income；amount 是正数；category 从 " + "、".join(CATEGORIES) + " 里选；"
     "note 不超过 8 个字；date 用 YYYY-MM-DD（「昨天」要换算，没说就用今天）。\n"
-    "B. 其它情况（聊天、提问、闲聊、没有金额）直接用一两句中文回答，不要输出 JSON。\n"
-    "一句话只能选 A 或 B 中的一种。"
+    "B. 如果这句话里**既**要记账（有金额）**又**在问账本或问别的事（混合意图），"
+    "调用 add_records 工具把要记的账做成草稿，需要时再调用 query_records 查账，"
+    "最后用一两句中文回答；不要输出 JSON。\n"
+    "C. 其它情况（聊天、提问、闲聊、没有金额）直接用一两句中文回答，不要输出 JSON。"
 )
 
 # 3.0 的默认角色卡：约 200 token 的中文骨架，用户可以在「AI 设置」里整段替换。
@@ -377,6 +386,37 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (2, 5)
 
 
+def _http_error(code: int, raw: str) -> AIError:
+    """把 HTTP 状态码翻成给人看的话（普通请求和流式请求共用）。"""
+    detail = f"HTTP {code}\n{raw[:600]}"
+    if code == 401:
+        return AIError("Key 不对或已失效，去设置里重新填", detail, status=code)
+    if code == 402:
+        return AIError("账户余额不足，去 platform.deepseek.com 充点钱", detail, status=code)
+    if code == 429:
+        return AIError("请求太频繁了，等几秒再发", detail, status=code)
+    if 500 <= code < 600:
+        return AIError("DeepSeek 服务器出错了，稍后再试", detail, status=code)
+    return AIError(f"请求失败（HTTP {code}）", detail, status=code)
+
+
+def _friendly_error(last: AIError) -> AIError:
+    """重试仍然失败时，给 429/503 换一句更明确的话。"""
+    if last.status == 503:
+        return AIError(
+            "DeepSeek 现在有点忙，自动重试 2 次也没成功，过一会儿再发",
+            last.detail,
+            status=last.status,
+        )
+    if last.status == 429:
+        return AIError(
+            "请求太频繁了，自动重试 2 次也没过，等半分钟再发",
+            last.detail,
+            status=last.status,
+        )
+    return last
+
+
 def _post_once(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
@@ -397,16 +437,7 @@ def _post_once(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict
             raw = exc.read().decode("utf-8", "replace")
         except Exception:
             pass
-        detail = f"HTTP {exc.code}\n{raw[:600]}"
-        if exc.code == 401:
-            raise AIError("Key 不对或已失效，去设置里重新填", detail, status=exc.code) from exc
-        if exc.code == 402:
-            raise AIError("账户余额不足，去 platform.deepseek.com 充点钱", detail, status=exc.code) from exc
-        if exc.code == 429:
-            raise AIError("请求太频繁了，等几秒再发", detail, status=exc.code) from exc
-        if 500 <= exc.code < 600:
-            raise AIError("DeepSeek 服务器出错了，稍后再试", detail, status=exc.code) from exc
-        raise AIError(f"请求失败（HTTP {exc.code}）", detail, status=exc.code) from exc
+        raise _http_error(exc.code, raw) from exc
     except urllib.error.URLError as exc:
         raise AIError("网络连不上，检查网络或 VPN", f"{exc}") from exc
     except TimeoutError as exc:
@@ -428,19 +459,130 @@ def _post_json(url: str, payload: dict, api_key: str, timeout: int = 45) -> dict
             time.sleep(RETRY_DELAYS[attempt])
     if last is None:  # 理论上不会发生
         raise AIError("请求失败")
-    if last.status == 503:
-        raise AIError(
-            "DeepSeek 现在有点忙，自动重试 2 次也没成功，过一会儿再发",
-            last.detail,
-            status=last.status,
-        ) from last
-    if last.status == 429:
-        raise AIError(
-            "请求太频繁了，自动重试 2 次也没过，等半分钟再发",
-            last.detail,
-            status=last.status,
-        ) from last
-    raise last
+    raise _friendly_error(last)
+
+
+def _stream_once(
+    url: str,
+    payload: dict,
+    api_key: str,
+    timeout: int = 60,
+    on_delta=None,
+) -> dict:
+    """流式发请求：边收边把「累计文本」通过 on_delta 报给界面。
+
+    返回和普通响应同形的 dict：{"choices": [{"message": {...}}], "usage": ..., "model": ...}，
+    这样后面的 _finalize / _note_usage 不用分叉。
+    """
+    body_payload = dict(payload)
+    body_payload["stream"] = True
+    # 不加 include_usage，最后一块就没有 usage，花费统计会静默停摆
+    body_payload["stream_options"] = {"include_usage": True}
+    body = json.dumps(body_payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+    )
+    parts: list[str] = []
+    usage: dict = {}
+    model = str(payload.get("model") or "")
+    tool_calls: dict[int, dict] = {}
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_text = line[5:].strip()
+                if chunk_text == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(chunk_text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("model"):
+                    model = str(chunk["model"])
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    continue
+                delta = choices[0].get("delta") or {}
+                piece = delta.get("content")
+                if piece:
+                    parts.append(piece)
+                    if on_delta is not None:
+                        on_delta("".join(parts))
+                for tc in delta.get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    try:
+                        index = int(tc.get("index") or 0)
+                    except (TypeError, ValueError):
+                        index = 0
+                    slot = tool_calls.setdefault(
+                        index,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    function = tc.get("function") or {}
+                    if function.get("name"):
+                        slot["function"]["name"] += function["name"]
+                    if function.get("arguments"):
+                        slot["function"]["arguments"] += function["arguments"]
+    except urllib.error.HTTPError as exc:
+        raw = ""
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        raise _http_error(exc.code, raw) from exc
+    except urllib.error.URLError as exc:
+        raise AIError("网络连不上，检查网络或 VPN", f"{exc}") from exc
+    except TimeoutError as exc:
+        raise AIError("等了太久没响应，检查网络或 VPN", f"{exc}") from exc
+    message: dict = {"role": "assistant", "content": "".join(parts)}
+    if tool_calls:
+        message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+    return {"choices": [{"message": message}], "usage": usage, "model": model}
+
+
+def _stream_json(
+    url: str,
+    payload: dict,
+    api_key: str,
+    timeout: int = 60,
+    on_delta=None,
+) -> dict:
+    """流式 + 重试：还没吐出任何文字时，429/5xx 照旧自动重试；
+    已经开始显示文字了就不再重试（否则用户会看到同一句话重复两遍）。"""
+    last: AIError | None = None
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        emitted = {"flag": False}
+
+        def watch(text: str) -> None:
+            emitted["flag"] = True
+            if on_delta is not None:
+                on_delta(text)
+
+        try:
+            return _stream_once(url, payload, api_key, timeout, watch)
+        except AIError as exc:
+            last = exc
+            if emitted["flag"] or exc.status not in RETRY_STATUS or attempt >= len(RETRY_DELAYS):
+                break
+            time.sleep(RETRY_DELAYS[attempt])
+    if last is None:
+        raise AIError("请求失败")
+    raise _friendly_error(last)
 
 
 def _extract_json(text: str) -> dict:
@@ -500,6 +642,29 @@ def _normalize_items(data: dict, today: date) -> list[dict]:
             }
         )
     return items
+
+
+def _draft_key(item: dict) -> tuple:
+    return (
+        item.get("type") or "expense",
+        round(float(item.get("amount") or 0), 2),
+        item.get("category") or "其他",
+        str(item.get("note") or ""),
+        str(item.get("date") or ""),
+    )
+
+
+def _merge_draft_items(first: list[dict], second: list[dict]) -> list[dict]:
+    """合并两批账目草稿，按 _draft_key 去重，保持先后顺序。"""
+    merged: list[dict] = []
+    seen: set[tuple] = set()
+    for item in list(first or []) + list(second or []):
+        key = _draft_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return merged
 
 
 def record_messages(text: str, history: list[dict] | None, today: date) -> list[dict]:
@@ -614,6 +779,39 @@ MEMORY_TOOL = {
 }
 
 
+ADD_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "add_records",
+        "description": (
+            "把用户这句话里要记的账整理成草稿，界面上会显示草稿卡，用户点「保存」后才真正入账。"
+            "用于混合意图（既记账又问账/问别的事），或模型想通过工具而不是 JSON 记账时。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "description": "要记的账目，一笔一个；今天日期见用户消息末尾",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "type": {"type": "string", "enum": ["expense", "income"]},
+                            "amount": {"type": "number", "description": "正数，不带货币符号"},
+                            "category": {"type": "string", "enum": CATEGORIES},
+                            "note": {"type": "string", "description": "不超过 8 个字的备注，可空"},
+                            "date": {"type": "string", "description": "YYYY-MM-DD，没说就用今天"},
+                        },
+                        "required": ["amount"],
+                    },
+                },
+            },
+            "required": ["items"],
+        },
+    },
+}
+
+
 def query_records(
     records: list[dict],
     start: str | None = None,
@@ -699,7 +897,7 @@ def chat_messages(
     """system(角色卡+聊天规则+记忆) + 历史 + 本轮（注明今天几号）。"""
     api_key, base_url, model, persona = _api_context(settings)
     system = f"{persona}\n\n{CHAT_SYSTEM_PROMPT}"
-    lines = memory_lines(settings)
+    lines = memory_lines(settings, text)
     if lines:
         system += "\n\n你记得关于用户的事（自然地用，不要逐条复述）：\n" + "\n".join(lines)
     messages = [{"role": "system", "content": system}]
@@ -860,10 +1058,13 @@ def ai_ask(
     today: date | None = None,
     history: list[dict] | None = None,
     on_usage=None,
+    on_delta=None,
 ) -> tuple[str, list[dict]]:
     """带 query_records 工具的对话：模型可以主动查账再回答。
 
-    最多往返 3 轮工具；之后强制收尾，不再给工具。
+    - 最多往返 3 轮工具，之后强制收尾（不再给工具）
+    - 给了 on_delta 就是流式：每收到一段文字回调一次（参数是累计文本）
+    - 模型在写账目 JSON（以 { 或 ``` 开头）时不往气泡里吐，免得用户看到一堆符号
     """
     today = today or date.today()
     api_key, base_url, model, persona = _api_context(settings)
@@ -874,11 +1075,35 @@ def ai_ask(
         "temperature": float(settings.get("temperature_chat") or 0.7),
         "max_tokens": int(settings.get("max_tokens") or 512),
         "thinking": {"type": "disabled"},
-        "tools": [QUERY_TOOL] + ([MEMORY_TOOL] if settings.get("memory_enabled", True) else []),
+        "tools": [ADD_TOOL, QUERY_TOOL]
+        + ([MEMORY_TOOL] if settings.get("memory_enabled", True) else []),
         "tool_choice": "auto",
     }
+    url = f"{base_url}/chat/completions"
+
+    def ask(current: dict) -> dict:
+        """流式/非流式在这里分叉，其余逻辑共用。"""
+        if on_delta is None:
+            return _post_json(url, current, api_key)
+        mode = {"seen": ""}
+
+        def emit(cumulative: str) -> None:
+            stripped = cumulative.lstrip()
+            if not stripped:
+                return
+            if not mode["seen"]:
+                if stripped.startswith("{") or stripped.startswith("```"):
+                    mode["seen"] = "json"
+                    return
+                mode["seen"] = "chat"
+            if mode["seen"] == "chat":
+                on_delta(cumulative)
+
+        return _stream_json(url, current, api_key, on_delta=emit)
+
+    added: list[dict] = []
     for _round in range(3):
-        data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+        data = ask(payload)
         _note_usage(data, settings, on_usage)
         try:
             message = data["choices"][0]["message"]
@@ -886,7 +1111,11 @@ def ai_ask(
             raise AIError("返回格式不对", json.dumps(data, ensure_ascii=False)[:600])
         calls = message.get("tool_calls") or []
         if not calls:
-            return _finalize(message.get("content") or "", data, today)
+            content = message.get("content") or ""
+            if added and not content.strip():
+                return "草稿准备好了，点下面的「保存」就记上。", added
+            reply, items = _finalize(content, data, today)
+            return reply, _merge_draft_items(added, items)
         messages.append(
             {
                 "role": "assistant",
@@ -913,6 +1142,10 @@ def ai_ask(
                 result = query_summary(rows)
             elif name == "remember":
                 result = remember(args.get("text") or "")
+            elif name == "add_records":
+                new_items = _normalize_items({"items": args.get("items")}, today)
+                added = _merge_draft_items(added, new_items)
+                result = {"ok": True, "count": len(new_items), "items": new_items}
             else:
                 result = {"error": f"没有这个工具：{name}"}
             messages.append(
@@ -925,13 +1158,14 @@ def ai_ask(
         payload["messages"] = messages
     payload.pop("tools", None)
     payload.pop("tool_choice", None)
-    data = _post_json(f"{base_url}/chat/completions", payload, api_key)
+    data = ask(payload)
     _note_usage(data, settings, on_usage)
     try:
         content = data["choices"][0]["message"]["content"] or ""
     except (KeyError, IndexError, TypeError):
         raise AIError("返回格式不对", json.dumps(data, ensure_ascii=False)[:600])
-    return _finalize(content, data, today)
+    reply, items = _finalize(content, data, today)
+    return reply, _merge_draft_items(added, items)
 
 
 def test_key(settings: dict) -> str:
@@ -1046,6 +1280,12 @@ def load_chat() -> list:
 
 def save_chat(messages: list) -> None:
     save_json(CHAT_FILE, {"messages": [m.to_dict() for m in messages[-2:]]})
+
+
+def save_partial_chat(messages: list) -> None:
+    """中途落盘用：空的「正在想…」占位不写；已经收到的半截文本按聊天内容存下来。"""
+    keep = [m for m in messages if not (m.pending and not m.text)]
+    save_chat(keep)
 
 
 def trim_messages(messages: list, limit: int = 200) -> list:
@@ -1205,8 +1445,14 @@ def remember(text: str, settings: dict | None = None) -> dict:
     return {"ok": True}
 
 
-def memory_lines(settings: dict) -> list[str]:
-    """拼成 system 里的几行：档案若干条 + 最近一段摘要（有的话）。"""
+def _query_grams(text: str) -> set[str]:
+    """把一句话切成相邻两字片段，用来粗略匹配旧摘要（不引入分词依赖）。"""
+    chars = [c for c in (text or "") if not c.isspace()]
+    return {chars[i] + chars[i + 1] for i in range(len(chars) - 1)}
+
+
+def memory_lines(settings: dict, query: str = "") -> list[str]:
+    """拼成 system 里的几行：档案若干条 + 最近一段摘要 + 跟本轮话题相关的旧摘要。"""
     if not settings.get("memory_enabled", True):
         return []
     entries = load_memory()
@@ -1216,6 +1462,17 @@ def memory_lines(settings: dict) -> list[str]:
     lines = [f"- {row['text']}" for row in facts[-max(1, limit):]]
     if digests:
         lines.append(f"（最近的聊天摘要）{digests[-1].get('text') or ''}")
+        grams = _query_grams(query)
+        if grams:
+            scored: list[tuple[int, dict]] = []
+            for row in digests[:-1]:
+                text = str(row.get("text") or "")
+                score = sum(1 for g in grams if g in text)
+                if score >= 1:
+                    scored.append((score, row))
+            scored.sort(key=lambda kv: (kv[0], str(kv[1].get("created") or "")), reverse=True)
+            for _score, row in scored[:2]:
+                lines.append(f"（相关的旧摘要）{row.get('text') or ''}")
     return lines
 
 
@@ -1593,18 +1850,28 @@ class ChatView:
         )
 
     def bubble_pending(self, msg: Msg) -> ft.Control:
+        """等待回复的占位气泡：还没吐字时显示转圈；流式开始后直接显示已到的文字。"""
+        if msg.text:
+            content: ft.Control = ft.Text(msg.text, size=13)
+            padding = ft.Padding(12, 10, 12, 10)
+        else:
+            content = ft.Row(
+                [
+                    ft.ProgressRing(width=14, height=14, stroke_width=2, color=ft.Colors.GREY_500),
+                    ft.Text("正在想…", size=12, color=ft.Colors.GREY_600),
+                ],
+                spacing=8,
+            )
+            padding = ft.Padding(12, 8, 12, 8)
         return ft.Row(
             key=f"m{id(msg)}",
             controls=[
                 ft.Container(
-                    content=ft.Row(
-                        [
-                            ft.ProgressRing(width=14, height=14, stroke_width=2, color=ft.Colors.GREY_500),
-                            ft.Text("正在记账…", size=12, color=ft.Colors.GREY_600),
-                        ],
-                        spacing=8,
-                    ),
-                    padding=ft.Padding(12, 8, 12, 8),
+                    content=content,
+                    bgcolor=ft.Colors.GREY_100 if msg.text else None,
+                    border_radius=14,
+                    padding=padding,
+                    max_width=self.bubble_max_width() + 24,
                 )
             ],
         )
@@ -1644,13 +1911,16 @@ class ChatView:
 
     def bubble_records(self, index: int, msg: Msg) -> ft.Control:
         titles = "、".join(dict.fromkeys(i.get("category", "其他") for i in msg.items))
-        controls: list[ft.Control] = [
+        controls: list[ft.Control] = []
+        if msg.text:
+            controls.append(ft.Text(msg.text, size=13))
+        controls.append(
             ft.Text(
                 f"{'已记账' if msg.saved else '拆出'} {len(msg.items)} 笔 · {titles}",
                 size=13,
                 weight=ft.FontWeight.BOLD,
             )
-        ]
+        )
         for item_index, item in enumerate(msg.items):
             controls.append(self.build_draft_editor(index, item_index, item, msg.saved))
         controls.append(
@@ -3323,6 +3593,10 @@ class App:
         if selected:
             self.tab = selected[0]
             self.tabs.selected = [self.tab]
+            try:
+                save_partial_chat(self.messages)  # 切页时把手里的半截文本落盘
+            except Exception:  # noqa: BLE001
+                pass
             self.refresh()
 
     # -------------------------------------------------------- 记账页（聊天）
@@ -3352,6 +3626,21 @@ class App:
         self.messages.append(pending)
         self.refresh()
         settings = dict(self.settings)
+        # 流式刷新节流：每 80ms 最多重画一次；每 2 秒最多落盘一次半截文本
+        pacing = {"last_ui": 0.0, "last_save": 0.0}
+
+        def on_delta(full_text: str) -> None:
+            pending.text = full_text
+            now = time.time()
+            if now - pacing["last_ui"] >= 0.08:
+                pacing["last_ui"] = now
+                self.refresh()
+            if now - pacing["last_save"] >= 2.0:
+                pacing["last_save"] = now
+                try:
+                    save_partial_chat(self.messages)  # 中途退出也留下已经收到的那部分
+                except Exception:  # noqa: BLE001 - 落盘失败不影响这一轮
+                    pass
 
         def work() -> None:
             notes: list[str] = []
@@ -3362,10 +3651,11 @@ class App:
                     self.records,
                     history=self.chat.history(),
                     on_usage=lambda info: notes.append(info["alert"]) if info.get("alert") else None,
+                    on_delta=on_delta,
                 )
                 if items:
                     pending.items = items
-                    pending.text = text
+                    pending.text = reply if reply else ""
                     pending.pending = False
                 else:
                     self.replace_message(pending, Msg(role="ai", text=reply, kind="chat"))
