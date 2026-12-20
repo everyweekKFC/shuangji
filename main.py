@@ -1,4 +1,4 @@
-"""爽记 —— 一句话记账。
+﻿"""爽记 —— 一句话记账。
 
 v1.0（2026-12）：只接 DeepSeek，聊天式界面，本地规则解析已封存到
 `local_parser_backup.py`。
@@ -20,6 +20,9 @@ v2.4.0（2026-12-19）：回复改成流式（边收边显示）；工具往返�
 v2.5.0（2026-12-20）：聊天支持混合意图（一句话里既记账又问别的）：
 新增 add_records 工具生成账目草稿（点保存才入账），可同时调用 query_records
 查账；旧聊天摘要按关键词检索后带入（不再只带最近一段）。
+v2.6.0（2026-12-20）：主动消息接入 flet-notifications：App 在后台或关掉后，
+系统通知也能按时送达（模板/模型两种内容，按设置里的「说什么」走）；
+记忆检索去掉标点和虚词，短查询单字也保留；修复应用内提醒可能错过时间点的问题。
 
 运行：python main.py
 打包：把整个文件夹传到 GitHub，Actions 会自动出 APK。
@@ -56,6 +59,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -66,6 +70,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import flet as ft
+
+try:  # 只在手机/电脑打包版里有；桌面 python main.py 没有这个扩展
+    import flet_notifications as ftn
+except Exception:  # noqa: BLE001
+    ftn = None
 
 APP_NAME = "爽记"
 DEFAULT_PROVIDER = "DeepSeek"
@@ -1312,8 +1321,8 @@ def write_backup(records: list[dict], messages: list) -> str:
 
 def backup_hint(exported_at: str) -> str:
     if not exported_at:
-        return "还没有自动备份"
-    return f"上次自动备份：{exported_at.replace('T', ' ')[:16]}"
+        return "还没有保存过"
+    return f"上次保存：{exported_at.replace('T', ' ')[:16]}"
 
 
 # ---------------------------------------------------------------- 快照
@@ -1445,10 +1454,42 @@ def remember(text: str, settings: dict | None = None) -> dict:
     return {"ok": True}
 
 
+# 检索用的虚词：去掉这些，避免「今天怎么样」「我们那个」随便命中旧摘要。
+_QUERY_STOP_CHARS = frozenset("的了吗呢吧啊呀哦嗯嘛么着过地得们这那哪谁啥咋")
+_QUERY_STOP_GRAMS = frozenset({
+    "我们", "你们", "他们", "她们", "它们", "咱们", "自己", "这个", "那个", "这些", "那些",
+    "什么", "怎么", "怎样", "哪里", "哪个", "多少", "几笔", "为什么", "怎么样",
+    "可以", "就是", "还是", "不过", "因为", "所以", "然后", "已经", "没有", "一个",
+    "不会", "不是", "的话", "现在", "今天", "明天", "昨天", "最近", "一点", "一下",
+    "感觉", "觉得", "知道", "时候", "比较", "应该", "可能", "但是", "如果", "而且",
+    "或者", "还有", "是不是", "能不能", "要不要", "会不会", "我想", "我要", "帮我",
+    "给我", "请问", "主要", "大概", "好像", "有点", "一直", "其实", "真的", "非常",
+    "特别", "只是", "于是", "因此", "虽然", "尽管", "只要", "只有", "除了", "关于",
+    "对于", "通过", "根据", "按照", "由于", "为了", "以及",
+})
+
+
 def _query_grams(text: str) -> set[str]:
-    """把一句话切成相邻两字片段，用来粗略匹配旧摘要（不引入分词依赖）。"""
-    chars = [c for c in (text or "") if not c.isspace()]
-    return {chars[i] + chars[i + 1] for i in range(len(chars) - 1)}
+    """把一句话切成有意义的片段：按标点/空白分段、去掉虚词，再取相邻两字。
+
+    没有分词依赖，只是比原来「整句忽略空格直接切」少了很多假匹配：
+    「我们 今天」不会再拼出「们今」这种跨词碎片；单独一个实词（比如「猫」）也会保留。
+    """
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", (text or "").lower())
+    grams: set[str] = set()
+    for segment in cleaned.split():
+        if len(segment) == 1:
+            if segment not in _QUERY_STOP_CHARS:
+                grams.add(segment)
+            continue
+        for i in range(len(segment) - 1):
+            gram = segment[i:i + 2]
+            if gram in _QUERY_STOP_GRAMS:
+                continue
+            if any(ch in _QUERY_STOP_CHARS for ch in gram):
+                continue
+            grams.add(gram)
+    return grams
 
 
 def memory_lines(settings: dict, query: str = "") -> list[str]:
@@ -1464,11 +1505,15 @@ def memory_lines(settings: dict, query: str = "") -> list[str]:
         lines.append(f"（最近的聊天摘要）{digests[-1].get('text') or ''}")
         grams = _query_grams(query)
         if grams:
+            # 两字片段算 2 分、单字算 1 分；查询里有多个片段时至少命中 2 分才算相关，
+            # 只有一个片段（如「猫」）时命中 1 次也算。
+            threshold = 1 if len(grams) == 1 else 2
             scored: list[tuple[int, dict]] = []
             for row in digests[:-1]:
-                text = str(row.get("text") or "")
-                score = sum(1 for g in grams if g in text)
-                if score >= 1:
+                text = str(row.get("text") or "").lower()
+                hits = [g for g in grams if g in text]
+                score = sum(2 if len(g) >= 2 else 1 for g in hits)
+                if score >= threshold:
                     scored.append((score, row))
             scored.sort(key=lambda kv: (kv[0], str(kv[1].get("created") or "")), reverse=True)
             for _score, row in scored[:2]:
@@ -1629,6 +1674,47 @@ def parse_times(text: str) -> list[str]:
     return sorted(set(times))
 
 
+def proactive_template_line(records: list[dict], day: str) -> str:
+    """不花钱的本地模板句：按当天账本挑一句。day 是 YYYY-MM-DD。"""
+    rows = [r for r in records if (r.get("date") or "")[:10] == day]
+    if rows:
+        totals: dict[str, float] = {}
+        for row in rows:
+            if row.get("type") == "income":
+                continue
+            name = row.get("category") or "未分类"
+            totals[name] = round(totals.get(name, 0.0) + float(row.get("amount") or 0), 2)
+        if totals:
+            top = max(totals.items(), key=lambda kv: kv[1])[0]
+            return f"今天记了 {len(rows)} 笔，{top}又占大头。"
+        return f"今天记了 {len(rows)} 笔，挺齐整。"
+    month = day[:7]
+    spent = sum(
+        float(r.get("amount") or 0)
+        for r in records
+        if (r.get("date") or "")[:7] == month and r.get("type") != "income"
+    )
+    if spent:
+        return f"这几天没动静，这个月已经花了 ¥{spent:.0f}。"
+    return PROACTIVE_TEMPLATES[0]
+
+
+def proactive_due_clock(times: list[str], now: datetime, fired: list[str]) -> str:
+    """到点且还没提醒过的时间；允许稍晚 5 分钟内补上（循环 45 秒检查一次不会漏）。"""
+    for clock in times:
+        if clock in fired:
+            continue
+        try:
+            hour, minute = int(clock[:2]), int(clock[3:])
+        except ValueError:
+            continue
+        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        delta = (now - target).total_seconds()
+        if 0 <= delta <= 300:
+            return clock
+    return ""
+
+
 class Proactive:
     """到点主动说话：先按模板，用户选了「让模型写」才花 token。"""
 
@@ -1648,8 +1734,8 @@ class Proactive:
             state = {"date": today, "fired": [], "count": 0}
         if state["count"] >= 2:
             return ""
-        clock = now.strftime("%H:%M")
-        if clock not in times or clock in state["fired"]:
+        clock = proactive_due_clock(times, now, state["fired"])
+        if not clock:
             return ""
         state["fired"].append(clock)
         if settings.get("proactive_skip_if_logged") and self.logged_today(today):
@@ -1671,33 +1757,14 @@ class Proactive:
         return self.template_line(today)
 
     def template_line(self, today: str) -> str:
-        rows = [r for r in self.app.records if (r.get("date") or "")[:10] == today]
-        if rows:
-            totals: dict[str, float] = {}
-            for row in rows:
-                if row.get("type") == "income":
-                    continue
-                name = row.get("category") or "未分类"
-                totals[name] = round(totals.get(name, 0.0) + float(row.get("amount") or 0), 2)
-            if totals:
-                top = max(totals.items(), key=lambda kv: kv[1])[0]
-                return f"今天记了 {len(rows)} 笔，{top}又占大头。"
-            return f"今天记了 {len(rows)} 笔，挺齐整。"
-        month = today[:7]
-        spent = sum(
-            float(r.get("amount") or 0)
-            for r in self.app.records
-            if (r.get("date") or "")[:7] == month and r.get("type") != "income"
-        )
-        if spent:
-            return f"这几天没动静，这个月已经花了 ¥{spent:.0f}。"
-        return PROACTIVE_TEMPLATES[0]
+        return proactive_template_line(self.app.records, today)
 
-    def model_line(self, today: str) -> str:
+    def model_line(self, today: str, clock: str = "") -> str:
         settings = self.app.settings
         api_key, base_url, model, persona = _api_context(settings)
         count = len([r for r in self.app.records if (r.get("date") or "")[:10] == today])
-        prompt = f"现在提醒用户记账。只回一句话，不超过 20 个字，不要客套。今天是 {today}，今天已记 {count} 笔。"
+        when = f"现在是 {clock}。" if clock else ""
+        prompt = f"{when}现在提醒用户记账。只回一句话，不超过 20 个字，不要客套。今天是 {today}，今天已记 {count} 笔。"
         payload = {
             "model": model,
             "messages": [
@@ -1717,6 +1784,352 @@ class Proactive:
         if not line:
             raise AIError("空回复")
         return line[:60]
+
+
+# ---------------------------------------------------------------- 系统通知
+# 打包版（手机/电脑）用 flet-notifications 把接下来几天的主动消息提前交给系统：
+# App 退到后台或被关掉，到点系统也会弹通知。桌面开发版（python main.py）没有
+# 这个扩展，照旧只用应用内提醒。规则与 Proactive 一致：每天最多 2 条、
+# 「当天已记账就不提醒」在排程时判断。
+
+NOTIFY_DAYS = 2            # 今天 + 明天
+NOTIFY_ID_BASE = 30000000  # 系统通知 id 要 32 位整数；MMDDHHMM 加这个基数
+NOTIFY_CACHE_FILE = os.path.join(DATA_DIR, "notify_cache.json")
+NOTIFY_PLAN_FILE = os.path.join(DATA_DIR, "notify_plan.json")
+
+
+def notify_available(page: ft.Page) -> bool:
+    """当前环境会不会排系统通知：打包版（手机/电脑）才有扩展。"""
+    if ftn is None:
+        return False
+    try:
+        return page.platform in {
+            ft.PagePlatform.ANDROID,
+            ft.PagePlatform.ANDROID_TV,
+            ft.PagePlatform.IOS,
+            ft.PagePlatform.MACOS,
+            ft.PagePlatform.WINDOWS,
+        }
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def notify_id(day: str, clock: str) -> int:
+    """同一天同一时间的通知编号固定，重复排程会覆盖而不是越积越多。"""
+    mmdd = day[5:7] + day[8:10]
+    return NOTIFY_ID_BASE + int(mmdd + clock.replace(":", ""))
+
+
+def notify_slots(
+    settings: dict,
+    records: list[dict],
+    now: datetime,
+    state: dict | None = None,
+    *,
+    include_today: bool = True,
+) -> list[dict]:
+    """算出要排给系统的通知（还不含文字）。
+
+    include_today=False 用于 App 回到前台时：当天的到点提醒交给应用内循环，
+    只把明天以后的先排上，免得同一个时间应用里、系统里各弹一次。
+    """
+    if not settings.get("proactive_enabled"):
+        return []
+    times = parse_times(settings.get("proactive_time"))
+    if not times:
+        return []
+    skip_if_logged = bool(settings.get("proactive_skip_if_logged"))
+    state = state if isinstance(state, dict) else {}
+    today = now.date()
+    slots: list[dict] = []
+    for offset in range(max(1, NOTIFY_DAYS)):
+        day = today + timedelta(days=offset)
+        day_text = day.isoformat()
+        if offset == 0 and not include_today:
+            continue
+        limit = 2
+        fired: set[str] = set()
+        if offset == 0 and state.get("date") == day_text:
+            limit = max(0, 2 - int(state.get("count") or 0))
+            fired = {str(item) for item in (state.get("fired") or [])}
+        if limit <= 0:
+            continue
+        if skip_if_logged and any((row.get("date") or "")[:10] == day_text for row in records):
+            continue
+        used = 0
+        for clock in times:
+            if used >= limit:
+                break
+            if clock in fired:
+                continue
+            try:
+                hour, minute = int(clock[:2]), int(clock[3:])
+            except ValueError:
+                continue
+            when = datetime(day.year, day.month, day.day, hour, minute)
+            if when <= now:
+                continue
+            slots.append({"date": day_text, "clock": clock, "when": when})
+            used += 1
+    return slots
+
+
+def load_notify_plan() -> list[dict]:
+    raw = load_json(NOTIFY_PLAN_FILE, [])
+    rows = raw.get("items") if isinstance(raw, dict) else raw
+    return [row for row in (rows or []) if isinstance(row, dict)]
+
+
+def save_notify_plan(rows: list[dict]) -> None:
+    save_json(NOTIFY_PLAN_FILE, {"items": rows})
+
+
+def absorb_notify_plan(now: datetime) -> None:
+    """把「时间已经过去」的系统通知记进 proactive.json。
+
+    手机可能在 App 关着的时候把提醒弹了；回到 App 时补上计数与 fired，
+    这样当天剩下名额、应用内提醒都不会重复。
+    """
+    rows = load_notify_plan()
+    if not rows:
+        return
+    state = load_proactive()
+    changed = False
+    for row in rows:
+        try:
+            when = datetime.strptime(f"{row.get('date')} {row.get('clock')}", "%Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            continue
+        if when > now:
+            continue
+        day_text = when.strftime("%Y-%m-%d")
+        clock = when.strftime("%H:%M")
+        if state.get("date") != day_text:
+            state = {"date": day_text, "fired": [], "count": 0}
+            changed = True
+        if clock not in state["fired"]:
+            state["fired"].append(clock)
+            state["count"] = int(state.get("count") or 0) + 1
+            changed = True
+    if changed:
+        save_proactive(state)
+
+
+def load_notify_cache() -> dict:
+    raw = load_json(NOTIFY_CACHE_FILE, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_notify_cache(cache: dict) -> None:
+    keep = list(cache.items())[-20:]
+    save_json(NOTIFY_CACHE_FILE, dict(keep))
+
+
+def notify_payload(day: str, clock: str, text: str) -> str:
+    return json.dumps({"date": day, "clock": clock, "text": text}, ensure_ascii=False)
+
+
+def parse_notify_payload(payload: str) -> dict:
+    try:
+        data = json.loads(payload or "")
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    day = str(data.get("date") or "")
+    clock = str(data.get("clock") or "")
+    if not day or not clock:
+        return {}
+    return {"date": day, "clock": clock, "text": str(data.get("text") or "")}
+
+
+class SystemNotifications:
+    """把未来的主动消息排进系统通知；App 不在前台也能到点弹出来。"""
+
+    def __init__(self, app: "App"):
+        self.app = app
+        self.service = None
+        self.available = False
+        self.foreground = True
+        self._busy = False
+        self._pending = False
+
+    def attach(self) -> None:
+        """在页面启动时调用一次：建服务、挂事件、听前后台变化。"""
+        if not notify_available(self.app.page):
+            return
+        try:
+            self.service = ftn.Notifications(on_tap=self._on_tap, on_action=self._on_action)
+            self.available = True
+        except Exception:  # noqa: BLE001
+            self.service = None
+            self.available = False
+            return
+        try:
+            self.app.page.on_app_lifecycle_state_change = self._on_lifecycle
+        except Exception:  # noqa: BLE001
+            pass
+
+    def schedule(self) -> None:
+        """同步回调里随手调用：立刻返回，真正的排程丢给事件循环。"""
+        if not self.available:
+            return
+        self._pending = True
+        if self._busy:
+            return
+        try:
+            self.app.page.run_task(self._run)
+        except Exception:  # noqa: BLE001
+            self._pending = False
+            self._busy = False
+
+    async def _run(self) -> None:
+        self._busy = True
+        try:
+            while self._pending:
+                self._pending = False
+                try:
+                    await self._sync_once()
+                except Exception:  # noqa: BLE001 - 通知失败不能影响主程序
+                    pass
+        finally:
+            self._busy = False
+
+    async def _sync_once(self) -> None:
+        service = self.service
+        if service is None:
+            return
+        now = datetime.now()
+        absorb_notify_plan(now)
+        settings = self.app.settings
+        slots = notify_slots(
+            settings,
+            self.app.records,
+            now,
+            load_proactive(),
+            include_today=not self.foreground,
+        )
+        try:
+            await service.cancel_all_pending()
+        except Exception:  # noqa: BLE001
+            pass
+        if not slots:
+            save_notify_plan([])
+            return
+        try:
+            enabled = await service.are_notifications_enabled()
+        except Exception:  # noqa: BLE001
+            enabled = False
+        if not enabled:
+            save_notify_plan([])
+            return
+        texts = await asyncio.to_thread(self._texts_for, slots)
+        plan: list[dict] = []
+        for slot, text in zip(slots, texts):
+            nid = notify_id(slot["date"], slot["clock"])
+            try:
+                await service.schedule(
+                    id=nid,
+                    when=slot["when"],
+                    title=APP_NAME,
+                    body=text,
+                    payload=notify_payload(slot["date"], slot["clock"], text),
+                )
+            except Exception:  # noqa: BLE001 - 单条排不上不影响其余的
+                continue
+            plan.append({"id": nid, "date": slot["date"], "clock": slot["clock"], "text": text})
+        save_notify_plan(plan)
+
+    def _texts_for(self, slots: list[dict]) -> list[str]:
+        """给每个时间点准备一句话（模板直接算；模型按天缓存，省钱）。"""
+        settings = self.app.settings
+        use_model = settings.get("proactive_source") == "model"
+        cache = load_notify_cache() if use_model else {}
+        cache_changed = False
+        texts: list[str] = []
+        for slot in slots:
+            day = slot["date"]
+            if not use_model:
+                if day == date.today().isoformat():
+                    texts.append(proactive_template_line(self.app.records, day))
+                else:
+                    texts.append(PROACTIVE_TEMPLATES[1])
+                continue
+            count = len([r for r in self.app.records if (r.get("date") or "")[:10] == day])
+            key = f"{day}|{slot['clock']}|{count}"
+            text = str(cache.get(key) or "")
+            if not text:
+                try:
+                    text = self.app.proactive.model_line(day, clock=slot["clock"])[:60]
+                except Exception:  # noqa: BLE001 - 模型失败退回模板
+                    if day == date.today().isoformat():
+                        text = proactive_template_line(self.app.records, day)
+                    else:
+                        text = PROACTIVE_TEMPLATES[1]
+                cache[key] = text
+                cache_changed = True
+            texts.append(text)
+        if cache_changed:
+            save_notify_cache(cache)
+        return texts
+
+    async def _request_and_sync(self) -> None:
+        """保存设置时用：如果打开了主动消息，就先确保通知权限，再重排。"""
+        try:
+            if self.app.settings.get("proactive_enabled"):
+                enabled = await self.service.are_notifications_enabled()
+                if not enabled:
+                    await self.service.request_permissions()
+        except Exception:  # noqa: BLE001
+            pass
+        await self._sync_once()
+
+    def on_settings_saved(self) -> None:
+        if not self.available:
+            return
+        try:
+            self.app.page.run_task(self._request_and_sync)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_lifecycle(self, e) -> None:
+        state = getattr(e, "state", None)
+        if state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
+            self.foreground = True
+        elif state in (ft.AppLifecycleState.HIDE, ft.AppLifecycleState.PAUSE, ft.AppLifecycleState.DETACH):
+            self.foreground = False
+        else:
+            return
+        self.schedule()
+
+    def _on_tap(self, e) -> None:
+        info = parse_notify_payload(getattr(e, "payload", "") or "")
+        if not info:
+            return
+        self._mark_fired(info["date"], info["clock"])
+        text = info.get("text") or ""
+        if text:
+            try:
+                self.app.messages.append(Msg(role="ai", text=text, kind="chat"))
+                save_chat(self.app.messages)
+                self.app.refresh()
+            except Exception:  # noqa: BLE001
+                pass
+        self.schedule()
+
+    def _on_action(self, e) -> None:
+        self._on_tap(e)
+
+    @staticmethod
+    def _mark_fired(day: str, clock: str) -> None:
+        state = load_proactive()
+        if state.get("date") != day:
+            state = {"date": day, "fired": [], "count": 0}
+        if clock not in state["fired"]:
+            state["fired"].append(clock)
+            if int(state.get("count") or 0) < 2:
+                state["count"] = int(state.get("count") or 0) + 1
+        save_proactive(state)
 
 
 class ChatController:
@@ -2520,6 +2933,7 @@ class Dialogs:
                 self.app.records = apply_import(self.app.records, snapshot_items, merge=False)
                 save_records(self.app.records)
                 self.app.backup_time = write_backup(self.app.records, self.app.messages)
+                self.app.ledger_changed()
                 page.pop_dialog()
                 page.pop_dialog()
                 self.app.refresh()
@@ -2582,6 +2996,7 @@ class Dialogs:
             )
             save_records(self.app.records)
             self.app.backup_time = write_backup(self.app.records, self.app.messages)
+            self.app.ledger_changed()
             self.app.page.pop_dialog()
             self.app.toast(f"记好了：{'收入' if type_switch.value else '支出'} {money(amount)}")
             self.app.refresh()
@@ -2633,6 +3048,7 @@ class Dialogs:
             row["type"] = "income" if type_switch.value else "expense"
             save_records(self.app.records)
             self.app.backup_time = write_backup(self.app.records, self.app.messages)
+            self.app.ledger_changed()
             self.app.page.pop_dialog()
             self.app.refresh()
 
@@ -2643,6 +3059,7 @@ class Dialogs:
                 pass
             save_records(self.app.records)
             self.app.backup_time = write_backup(self.app.records, self.app.messages)
+            self.app.ledger_changed()
             self.app.page.pop_dialog()
             self.app.refresh()
 
@@ -2927,8 +3344,8 @@ SETTING_FIELDS: list[dict] = [
 
 CARD_SPECS: list[tuple[str, str, str]] = [
     ("A", "A. 角色卡", "它会照这段话来演。写得越像人，越有活人感；大约 200 token 最划算。"),
-    ("B", "B. 对话与记忆", "记忆分三层：档案（每轮都带，约 120 token）、最近几轮对话、偶尔生成的摘要。账本永远不预先塞给它，只在你要查的时候去翻。"),
-    ("C", "C. 主动消息", "3.0 只在设定时间说一句，一天最多 1–2 次；默认用本地模板，不花 token。"),
+    ("B", "B. 对话与记忆", "记忆分三层：档案（每轮都带，约 120 token）、最近几轮对话、偶尔生成的摘要。账本永远不预先塞给它，只在你要查的时候去翻；问旧事时会按关键词去翻旧摘要。"),
+    ("C", "C. 主动消息", "到设定时间说一句，一天最多 2 条；手机/电脑打包版在后台或关掉后也会弹系统通知，桌面开发版只在应用内提醒。默认本地模板不花钱。"),
     ("D", "D. 模型与花费", "Key 只存在这台设备上。记账用小模型就够，聊天想更像人可以用 pro。"),
     ("E", "E. 导出", "角色卡和账本分开导出，方便分享或换设备。"),
     ("F", "F. 账本与数据", "备份、清空、数据位置都在这里。"),
@@ -3170,7 +3587,7 @@ class AiSettingsView:
                 ],
             ),
             ft.FilledButton("保存设置", height=46, on_click=lambda _e: self._save(c)),
-            self._hint("角色卡、记忆、主动消息、花费提醒要等 3.0 才生效；现在保存只是先存起来。"),
+            self._hint("保存后立即生效。手机/电脑打包版第一次打开主动消息时会申请通知权限。"),
             ft.Container(height=16),
         ]
 
@@ -3251,7 +3668,8 @@ class AiSettingsView:
             self.app.settings[key] = self._read_setting(spec, control)
         save_settings(self.app.settings)
         self.close()
-        self._toast("已保存（记忆 / 主动消息 / 花费提醒 3.0 生效）")
+        self.app.notify.on_settings_saved()
+        self._toast("已保存")
 
 
 class App:
@@ -3303,6 +3721,7 @@ class App:
         # 视图对象：各管一块界面，App 只把状态和回调交给它们
         self.chat = ChatController(self)
         self.proactive = Proactive(self)
+        self.notify = SystemNotifications(self)
         self.chat_view = ChatView(self)
         self.list_view = ListView(self)
         self.stats_view = StatsView(self)
@@ -3388,6 +3807,15 @@ class App:
         )
         self.refresh()
         self.schedule_proactive()
+        self.notify.attach()
+        self.notify.schedule()
+
+    def ledger_changed(self) -> None:
+        """账本变了（记过账 / 清空 / 恢复）后刷新系统里的提醒排程。"""
+        try:
+            self.notify.schedule()
+        except Exception:  # noqa: BLE001
+            pass
 
     def schedule_proactive(self) -> None:
         """每分钟看一眼有没有到点；只在页面活着的时候跑。"""
@@ -3405,6 +3833,9 @@ class App:
                 pass
 
     def check_proactive(self) -> None:
+        # 已退到后台且系统通知可用时，到点由系统弹；应用内不再重复插一条。
+        if not getattr(self.notify, "foreground", True) and self.notify.available:
+            return
         line = self.proactive.due(datetime.now())
         if not line:
             return
@@ -3712,6 +4143,7 @@ class App:
         msg.saved = True
         save_records(self.records)
         self.backup_time = write_backup(self.records, self.messages)
+        self.ledger_changed()
         save_chat(self.messages)
         self.refresh()
 
@@ -3765,6 +4197,7 @@ class App:
         self.messages.clear()
         save_chat([])
         self.backup_time = write_backup(self.records, self.messages)
+        self.ledger_changed()
         self.refresh()
         return snapshot
 
